@@ -1,0 +1,20 @@
+{
+  "commands": {
+    "python -m pytest -v": {
+      "category": "verification",
+      "consecutive_failures": 0,
+      "consecutive_successes": 2,
+      "failures": 0,
+      "first_seen_at": "2026-11-29T12:31:25Z",
+      "last_exit_code": 0,
+      "last_outcome": "success",
+      "last_seen_at": "2026-11-29T12:31:55Z",
+      "policy_risk": "low",
+      "shape": "python -m pytest -v",
+      "successes": 2,
+      "total_runs": 2
+    }
+  },
+  "updated_at": "2026-11-29T12:31:55Z",
+  "version": 1
+}
