@@ -11,6 +11,9 @@ Configuration is loaded in this order:
 Practical implications:
 
 - if `TRACEY_CONFIG` is unset, Tracey runs entirely from compiled defaults plus any recognised environment overrides
+- if `TRACEY_CONFIG` is set but the file cannot be read or is not valid JSON for the schema, every entry point (`tracey`, `tracey-loader`, `tracey --supervisor`, the CLI and the dashboard) exits non-zero with the file path and the error position. Earlier releases logged a hidden warning and ran on the insecure defaults instead. Parser messages mask quoted values so a mistyped secret is not echoed
+- an unknown `auth.mode` (after `TRACEY_AUTH_MODE`) is also refused at load time, because it used to mean "auth off"
+- a running core that re-reads its config for governance keeps its current state, and logs a warning, when the file has become invalid; it does not exit
 - the JSON file may omit any field because the config structs use `serde(default)`
 - environment overrides are selective rather than exhaustive; they cover the most operationally significant knobs, not every field in the schema
 - sanitisation is always the final step, so out-of-range values are clamped and some invalid subsystem combinations are disabled automatically

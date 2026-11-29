@@ -59,10 +59,18 @@ use std::net::SocketAddr;
 use std::time::Duration;
 use tokio::sync::{broadcast, mpsc, watch};
 
+/// Log level used when `RUST_LOG` is unset.
+///
+/// `warn` keeps security warnings (published keys, refused updates, failed
+/// config reloads) visible in journald without the volume of `info`.
+pub const DEFAULT_LOG_DIRECTIVE: &str = "warn";
+
+/// Installs the global tracing subscriber. `RUST_LOG` overrides the default
+/// [`DEFAULT_LOG_DIRECTIVE`].
 pub fn init_tracing() {
-    let _ = tracing_subscriber::fmt()
-        .with_env_filter(tracing_subscriber::EnvFilter::from_default_env())
-        .try_init();
+    let filter = tracing_subscriber::EnvFilter::try_from_default_env()
+        .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new(DEFAULT_LOG_DIRECTIVE));
+    let _ = tracing_subscriber::fmt().with_env_filter(filter).try_init();
 }
 
 pub fn package_version() -> &'static str {
@@ -118,7 +126,7 @@ pub async fn run_tracey(args: Vec<String>) -> Result<(), Box<dyn std::error::Err
     }
 
     let runtime_options = cli::parse_runtime_start_options(&args)?;
-    let mut config = Config::load();
+    let mut config = Config::try_load()?;
     if let Some(mode) = runtime_options.ebpf_mode {
         tracing::info!(mode = %mode, "runtime eBPF mode override enabled");
         config.embedded.network_ebpf_mode = mode;

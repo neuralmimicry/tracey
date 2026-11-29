@@ -467,19 +467,19 @@ async fn run_cli_command(command: ParsedCliCommand) -> Result<(), Box<dyn Error>
             Ok(())
         }
         ParsedCliCommand::Status(http) => {
-            let config = Config::load();
+            let config = Config::try_load()?;
             let response = request_json(&config, &http, "/status", None).await?;
             print_status_output(&response, http.json)?;
             Ok(())
         }
         ParsedCliCommand::TraceyBanStatus(http) => {
-            let config = Config::load();
+            let config = Config::try_load()?;
             let response = request_json(&config, &http, "/tracey_ban", None).await?;
             print_tracey_ban_status_output(&response, http.json)?;
             Ok(())
         }
         ParsedCliCommand::TraceyGuardStatus(http) => {
-            let config = Config::load();
+            let config = Config::try_load()?;
             let response = request_json(&config, &http, "/tracey_guard", None).await?;
             print_tracey_guard_status_output(&response, http.json)?;
             Ok(())
@@ -492,7 +492,7 @@ async fn run_cli_command(command: ParsedCliCommand) -> Result<(), Box<dyn Error>
             source,
             ban_time_ms,
         } => {
-            let config = Config::load();
+            let config = Config::try_load()?;
             let response = request_json(
                 &config,
                 &http,
@@ -517,7 +517,7 @@ async fn run_cli_command(command: ParsedCliCommand) -> Result<(), Box<dyn Error>
             reason,
             source,
         } => {
-            let config = Config::load();
+            let config = Config::try_load()?;
             let response = request_json(
                 &config,
                 &http,
@@ -535,7 +535,7 @@ async fn run_cli_command(command: ParsedCliCommand) -> Result<(), Box<dyn Error>
             Ok(())
         }
         ParsedCliCommand::TraceyBanRefreshBackend { http, jail } => {
-            let config = Config::load();
+            let config = Config::try_load()?;
             let response = request_json(
                 &config,
                 &http,
@@ -590,7 +590,7 @@ async fn run_cli_command(command: ParsedCliCommand) -> Result<(), Box<dyn Error>
             Ok(())
         }
         ParsedCliCommand::TraceyGuardEnable(http) => {
-            let config = Config::load();
+            let config = Config::try_load()?;
             let response = request_json(
                 &config,
                 &http,
@@ -602,7 +602,7 @@ async fn run_cli_command(command: ParsedCliCommand) -> Result<(), Box<dyn Error>
             Ok(())
         }
         ParsedCliCommand::TraceyGuardDisable(http) => {
-            let config = Config::load();
+            let config = Config::try_load()?;
             let response = request_json(
                 &config,
                 &http,
@@ -614,7 +614,7 @@ async fn run_cli_command(command: ParsedCliCommand) -> Result<(), Box<dyn Error>
             Ok(())
         }
         ParsedCliCommand::TraceyGuardDeepDive { http, enabled } => {
-            let config = Config::load();
+            let config = Config::try_load()?;
             let response = request_json(
                 &config,
                 &http,
@@ -626,7 +626,7 @@ async fn run_cli_command(command: ParsedCliCommand) -> Result<(), Box<dyn Error>
             Ok(())
         }
         ParsedCliCommand::TraceyGuardTmr { http, enabled } => {
-            let config = Config::load();
+            let config = Config::try_load()?;
             let response = request_json(
                 &config,
                 &http,
@@ -638,7 +638,7 @@ async fn run_cli_command(command: ParsedCliCommand) -> Result<(), Box<dyn Error>
             Ok(())
         }
         ParsedCliCommand::TraceyGuardSetOverhead { http, pct } => {
-            let config = Config::load();
+            let config = Config::try_load()?;
             let response = request_json(
                 &config,
                 &http,
@@ -650,7 +650,7 @@ async fn run_cli_command(command: ParsedCliCommand) -> Result<(), Box<dyn Error>
             Ok(())
         }
         ParsedCliCommand::TraceyGuardSetParallelism { http, count } => {
-            let config = Config::load();
+            let config = Config::try_load()?;
             let response = request_json(
                 &config,
                 &http,
@@ -662,7 +662,7 @@ async fn run_cli_command(command: ParsedCliCommand) -> Result<(), Box<dyn Error>
             Ok(())
         }
         ParsedCliCommand::TraceyGuardForceScan(http) => {
-            let config = Config::load();
+            let config = Config::try_load()?;
             let response = request_json(
                 &config,
                 &http,

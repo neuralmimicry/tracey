@@ -160,7 +160,7 @@ Operator CLI notes:
 
 ## End-to-End Workflow Summary
 
-1. `Config::load()` assembles defaults, optional JSON from `TRACEY_CONFIG`, environment overrides, and a final sanitisation pass.
+1. `Config::try_load()` assembles defaults, optional JSON from `TRACEY_CONFIG`, environment overrides, and a final sanitisation pass. A config file that is set but unreadable or invalid stops startup instead of falling back to the defaults.
 2. `run_tracey()` wires shutdown, storage, inventory, channels, governance state, coordination, and optional subsystems.
 3. Producers publish `Event` values or inventory records.
 4. Swarm agents score events with online baselines and Type-n fuzzy refinement.

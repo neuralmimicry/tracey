@@ -750,32 +750,102 @@ impl Default for Config {
     }
 }
 
-impl Config {
-    /// Loads configuration from `TRACEY_CONFIG` (if present), applies env
-    /// overrides, and sanitizes values to safe operational ranges.
-    pub fn load() -> Self {
-        let path = std::env::var("TRACEY_CONFIG").ok();
-        if let Some(path) = path {
-            match std::fs::read_to_string(&path) {
-                Ok(raw) => match serde_json::from_str::<Config>(&raw) {
-                    Ok(mut cfg) => {
-                        cfg.apply_env_overrides();
-                        cfg.sanitize();
-                        return cfg;
-                    }
-                    Err(err) => {
-                        tracing::warn!("Failed to parse config from {}: {}", path, err);
-                    }
-                },
-                Err(err) => {
-                    tracing::warn!("Failed to read config from {}: {}", path, err);
-                }
+/// Why the configuration could not be loaded.
+///
+/// Messages name the file and the position of a parse error, but mask quoted
+/// values from the parser so that a mistyped secret is not echoed to logs.
+pub enum ConfigError {
+    /// `TRACEY_CONFIG` names a file that cannot be read.
+    Read {
+        path: String,
+        source: std::io::Error,
+    },
+    /// The file is not valid Tracey JSON.
+    Parse { path: String, message: String },
+    /// A security-relevant value is not one Tracey understands.
+    Invalid(String),
+}
+
+impl std::fmt::Display for ConfigError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Read { path, source } => {
+                write!(f, "cannot read Tracey config {path}: {source}")
             }
+            Self::Parse { path, message } => {
+                write!(f, "invalid Tracey config {path}: {message}")
+            }
+            Self::Invalid(message) => write!(f, "invalid Tracey config: {message}"),
         }
-        let mut cfg = Config::default();
+    }
+}
+
+impl std::fmt::Debug for ConfigError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        std::fmt::Display::fmt(self, f)
+    }
+}
+
+impl std::error::Error for ConfigError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        match self {
+            Self::Read { source, .. } => Some(source),
+            _ => None,
+        }
+    }
+}
+
+/// Accepted values of `auth.mode`, after trimming and lower-casing.
+pub const AUTH_MODES: &[&str] = &["off", "token", "oidc"];
+
+impl Config {
+    /// Loads configuration from `TRACEY_CONFIG` (if set), applies env
+    /// overrides, and sanitizes values to safe operational ranges.
+    ///
+    /// Fails closed (TRACEY-NMSTT-G09): when `TRACEY_CONFIG` is set but the
+    /// file cannot be read or parsed, or a security-relevant value such as
+    /// `auth.mode` is unknown, this returns an error instead of silently
+    /// running on the built-in defaults. Every entry point propagates the
+    /// error and exits non-zero.
+    pub fn try_load() -> Result<Self, ConfigError> {
+        let path = std::env::var_os("TRACEY_CONFIG").map(PathBuf::from);
+        Self::load_from(path.as_deref())
+    }
+
+    /// Like [`Config::try_load`], but reads `path` instead of `TRACEY_CONFIG`.
+    /// `None` starts from the defaults. Env overrides still apply.
+    pub fn load_from(path: Option<&std::path::Path>) -> Result<Self, ConfigError> {
+        let mut cfg = match path {
+            Some(path) => {
+                let display = path.display().to_string();
+                let raw = std::fs::read_to_string(path).map_err(|source| ConfigError::Read {
+                    path: display.clone(),
+                    source,
+                })?;
+                serde_json::from_str::<Config>(&raw).map_err(|err| ConfigError::Parse {
+                    path: display,
+                    message: mask_parser_values(&err.to_string()),
+                })?
+            }
+            None => Config::default(),
+        };
         cfg.apply_env_overrides();
+        cfg.validate_security()?;
         cfg.sanitize();
-        cfg
+        Ok(cfg)
+    }
+
+    /// Rejects security-relevant values that would otherwise fall back to an
+    /// insecure behaviour without any signal.
+    fn validate_security(&self) -> Result<(), ConfigError> {
+        let mode = self.auth.mode.trim().to_ascii_lowercase();
+        if !AUTH_MODES.contains(&mode.as_str()) {
+            return Err(ConfigError::Invalid(format!(
+                "auth.mode must be one of {}; an unknown mode would disable authentication",
+                AUTH_MODES.join(", ")
+            )));
+        }
+        Ok(())
     }
 
     fn sanitize(&mut self) {
@@ -2375,6 +2445,32 @@ fn sanitize_probe_cfg(cfg: &mut TraceyGuardProbeConfig) {
     cfg.timeout_ms = cfg.timeout_ms.clamp(50, 120_000);
 }
 
+/// Masks quoted literals in a serde_json error message, which can otherwise
+/// echo a value from the file (for example a token placed in a number field).
+fn mask_parser_values(message: &str) -> String {
+    let mut out = String::with_capacity(message.len());
+    let mut open: Option<char> = None;
+    for ch in message.chars() {
+        match open {
+            Some(quote) if ch == quote => {
+                out.push('…');
+                out.push(ch);
+                open = None;
+            }
+            Some(_) => {}
+            None if ch == '"' || ch == '`' => {
+                out.push(ch);
+                open = Some(ch);
+            }
+            None => out.push(ch),
+        }
+    }
+    if open.is_some() {
+        out.push('…');
+    }
+    out
+}
+
 fn default_agent_id() -> String {
     let hostname = std::env::var("HOSTNAME")
         .or_else(|_| std::env::var("COMPUTERNAME"))
@@ -2516,6 +2612,95 @@ mod tests {
         assert_eq!(cfg.event_rate_ms, 50);
         assert!(!cfg.discovery.enabled);
         assert!(!cfg.update.enabled);
+    }
+
+    fn temp_config(label: &str, contents: &str) -> PathBuf {
+        let path = std::env::temp_dir().join(format!(
+            "tracey-config-{label}-{}-{}.json",
+            std::process::id(),
+            crate::event::now_ms()
+        ));
+        std::fs::write(&path, contents).expect("write temp config");
+        path
+    }
+
+    #[test]
+    fn missing_config_file_fails_closed() {
+        let path = std::env::temp_dir().join("tracey-config-does-not-exist.json");
+        let err = Config::load_from(Some(&path)).expect_err("missing file must not load");
+        assert!(matches!(err, ConfigError::Read { .. }), "{err}");
+    }
+
+    #[test]
+    fn malformed_config_fails_closed_without_echoing_values() {
+        let path = temp_config(
+            "malformed",
+            r#"{"auth": {"mode": "token", "token": {"static_token": "sentinel-secret"}}, "agents": "sentinel-secret"}"#,
+        );
+        let err = Config::load_from(Some(&path)).expect_err("bad file must not load");
+        let _ = std::fs::remove_file(&path);
+        assert!(matches!(err, ConfigError::Parse { .. }), "{err}");
+        let message = err.to_string();
+        assert!(!message.contains("sentinel-secret"), "{message}");
+        assert!(message.contains("line 1"), "{message}");
+
+        let path = temp_config("truncated", r#"{"auth": {"mode": "token""#);
+        let err = Config::load_from(Some(&path)).expect_err("truncated file must not load");
+        let _ = std::fs::remove_file(&path);
+        assert!(matches!(err, ConfigError::Parse { .. }), "{err}");
+    }
+
+    #[test]
+    fn unknown_auth_mode_fails_closed() {
+        let path = temp_config("auth-mode", r#"{"auth": {"mode": "oauth"}}"#);
+        let err = Config::load_from(Some(&path)).expect_err("unknown mode must not load");
+        let _ = std::fs::remove_file(&path);
+        assert!(matches!(err, ConfigError::Invalid(_)), "{err}");
+    }
+
+    #[test]
+    fn valid_config_file_loads() {
+        let path = temp_config(
+            "valid",
+            r#"{"agent_id": "node-a", "auth": {"mode": "Token"}, "status": {"listen_addr": "127.0.0.1:48001"}}"#,
+        );
+        let cfg = Config::load_from(Some(&path)).expect("valid file loads");
+        let _ = std::fs::remove_file(&path);
+        assert_eq!(cfg.agent_id, "node-a");
+        assert_eq!(cfg.status.listen_addr, "127.0.0.1:48001");
+    }
+
+    #[test]
+    fn config_debug_redacts_every_secret() {
+        let mut cfg = Config::default();
+        cfg.agent_id = "visible-agent".to_string();
+        cfg.discovery.shared_key = "sentinel-discovery-key".to_string();
+        cfg.update.shared_key = "sentinel-update-key".to_string();
+        cfg.auth.token.static_token = Some("sentinel-static-token".to_string());
+        cfg.auth.token.session_url =
+            Some("https://user:sentinel-url-pass@id.example/s".to_string());
+        cfg.continuum_autoscaler.bearer_token = Some("sentinel-continuum-bearer".to_string());
+        cfg.continuum_autoscaler.recruit_token = Some("sentinel-recruit-token".to_string());
+        cfg.continuum_assessment.bearer_token = Some("sentinel-assessment-bearer".to_string());
+        cfg.resource_forecast.gail.bearer_token = Some("sentinel-gail-bearer".to_string());
+        cfg.ai_lab.policy.lab_token = Some("sentinel-lab-token".to_string());
+
+        let rendered = [
+            format!("{cfg:?}"),
+            crate::redact::redacted_json(&cfg),
+            format!("{:?}", cfg.discovery),
+            format!("{:?}", cfg.update),
+            format!("{:?}", cfg.auth),
+            format!("{:?}", cfg.continuum_autoscaler),
+            format!("{:?}", cfg.continuum_assessment),
+            format!("{:?}", cfg.resource_forecast),
+            format!("{:?}", cfg.ai_lab),
+        ];
+        for text in &rendered {
+            assert!(!text.contains("sentinel-"), "secret leaked: {text}");
+        }
+        assert!(rendered[0].contains("visible-agent"));
+        assert!(rendered[0].contains(crate::redact::REDACTED));
     }
 
     #[test]

@@ -47,7 +47,7 @@ pub(crate) struct ManagedChild {
 }
 
 pub async fn run_supervisor() -> Result<(), Box<dyn std::error::Error>> {
-    let config = Config::load();
+    let config = Config::try_load()?;
     let update_dir = config.update.update_dir.clone();
     let handoff_timeout = Duration::from_millis(config.update.handoff_timeout_ms);
 

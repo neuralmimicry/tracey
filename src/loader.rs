@@ -191,7 +191,7 @@ pub async fn run_loader(args: Vec<String>) -> Result<(), Box<dyn Error>> {
         return Ok(());
     }
 
-    let config = Config::load();
+    let config = Config::try_load()?;
     if !config.loader.enabled {
         return Err(std::io::Error::other("loader disabled in config").into());
     }

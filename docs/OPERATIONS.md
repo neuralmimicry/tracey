@@ -17,7 +17,8 @@ cargo run -- --version
 
 Behaviour:
 
-- loads `Config::load()`
+- loads `Config::try_load()`, and exits non-zero if `TRACEY_CONFIG` names a file that cannot be read or parsed (see "Config errors stop startup" below)
+- logs its effective configuration at `info` with every key and token redacted
 - starts the swarm core, storage, governance, coordination, and agents
 - starts default synthetic sensors unconditionally
 - starts embedded collectors on supported systems
@@ -135,7 +136,7 @@ Notes:
 The main runtime in `src/lib.rs` starts in a fixed order.
 
 1. Parse the CLI for `sign-update`, `--version`, and `--supervisor`.
-2. Load config from defaults, optional JSON, environment overrides, and sanitisation.
+2. Load config from defaults, optional JSON, environment overrides, and sanitisation. A config file that is set but unreadable or invalid, or an unknown `auth.mode`, stops startup here.
 3. Optionally re-exec via `sudo` if TraceyBan requires elevated access.
 4. Build shutdown, storage, inventory, governance state, coordination, auth, Slurm, and loader-threat handles plus the swarm channels.
 5. Start coordination election, the coordinator, Prometheus export, Continuum telemetry, Continuum assessment, Continuum autoscaler, swarm agents, and the status server.
@@ -576,11 +577,18 @@ Likely causes:
 - local broadcast is filtered on the network
 - peers are on a different segment
 
+### Config errors stop startup
+
+If `TRACEY_CONFIG` is set, the file must exist and parse. Otherwise `tracey`, `tracey-loader` and the CLI exit non-zero and print `cannot read Tracey config <path>` or `invalid Tracey config <path>: <error> at line L column C`. Quoted values in the parser message are masked. An unknown `auth.mode` is reported the same way. Fix the file and restart; earlier releases silently ran on the defaults (auth off, public keys) in this case.
+
+Without `RUST_LOG`, Tracey logs at `warn`, so refusals and security warnings reach journald. Set `RUST_LOG=info` for the startup configuration summary.
+
 ### Loader refuses to start
 
 Likely causes:
 
 - `loader.enabled` is false
+- `loader.peer_sync_enabled=true` without a usable update trust key (the error names the reason: unset, published, too short, or reused from `discovery.shared_key` or `auth.token.static_token`)
 - neither `update.shared_key` nor `discovery.shared_key` is configured
 - `loader/current/tracey-core` is missing
 - the existing core metadata or signature does not verify against the current artefact key
