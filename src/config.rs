@@ -34,7 +34,7 @@ impl Default for StorageConfig {
     }
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Clone, Serialize, Deserialize)]
 #[serde(default)]
 pub struct DiscoveryConfig {
     pub enabled: bool,
@@ -271,7 +271,7 @@ impl Default for EmbeddedConfig {
     }
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Clone, Serialize, Deserialize)]
 #[serde(default)]
 pub struct GailForecastConfig {
     pub enabled: bool,
@@ -662,7 +662,7 @@ impl Default for TraceyBanJailConfig {
     }
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Clone, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Config {
     pub agent_id: String,
@@ -2087,7 +2087,7 @@ impl Default for CoordinationConfig {
     }
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Clone, Serialize, Deserialize)]
 #[serde(default)]
 pub struct ContinuumAutoscalerConfig {
     pub enabled: bool,
@@ -2143,7 +2143,7 @@ impl Default for ContinuumAutoscalerConfig {
     }
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Clone, Serialize, Deserialize)]
 #[serde(default)]
 pub struct ContinuumAssessmentConfig {
     pub enabled: bool,
@@ -2297,7 +2297,7 @@ impl Default for AuthConfig {
     }
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Clone, Serialize, Deserialize)]
 #[serde(default)]
 pub struct TokenAuthConfig {
     pub session_url: Option<String>,
@@ -2448,6 +2448,18 @@ fn env_csv_any(names: &[&str]) -> Vec<String> {
     }
     out
 }
+
+// Every config struct that holds a credential prints through the redacting
+// serialiser, so `?config` can never leak a key or token (TRACEY-NMSTT-G10).
+crate::impl_redacted_debug!(
+    Config,
+    DiscoveryConfig,
+    GailForecastConfig,
+    ContinuumAutoscalerConfig,
+    ContinuumAssessmentConfig,
+    TokenAuthConfig,
+    crate::update::UpdateConfig,
+);
 
 #[cfg(test)]
 mod tests {

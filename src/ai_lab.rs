@@ -313,7 +313,7 @@ impl Default for AiLabConfig {
     }
 }
 
-#[derive(Clone, Debug, Serialize, Deserialize)]
+#[derive(Clone, Serialize, Deserialize)]
 #[serde(default)]
 pub struct ScopePolicy {
     pub lab_id: String,
@@ -759,6 +759,8 @@ impl FromStr for Ipv4Cidr {
         })
     }
 }
+
+crate::impl_redacted_debug!(ScopePolicy);
 
 #[cfg(test)]
 mod tests {

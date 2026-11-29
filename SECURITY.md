@@ -273,6 +273,8 @@ Recommended hardening steps:
 
 ## Logging, Audit, and Evidence Value
 
+Secrets are kept out of logs: configuration structs that hold keys or tokens print through a redacting serialiser, so the startup configuration line, `Debug` output and panics show `<redacted>` for every `*_key`, `*token*`, `*secret*`, `*password*`, `*credential*` and `*bearer*` field and strip `user:password@` from URLs. Config parse errors mask quoted values. Keys that earlier releases logged at startup (`RUST_LOG=info` or lower) should be treated as exposed and rotated.
+
 The JSONL storage stream can support security operations and later audit review because it records:
 
 - raw events from multiple producers

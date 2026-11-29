@@ -29,6 +29,7 @@ mod peer_compat;
 mod probe_backoff;
 pub mod probe_watch;
 pub mod prometheus_export;
+pub mod redact;
 pub mod refiner_tracking;
 pub mod resource_forecast;
 pub mod security;
@@ -122,7 +123,8 @@ pub async fn run_tracey(args: Vec<String>) -> Result<(), Box<dyn std::error::Err
         tracing::info!(mode = %mode, "runtime eBPF mode override enabled");
         config.embedded.network_ebpf_mode = mode;
     }
-    tracing::info!(?config, "tracey starting");
+    // Keys and tokens are redacted (TRACEY-NMSTT-G10).
+    tracing::info!(config = %redact::redacted_json(&config), "tracey starting");
     if let Some(code) = tracey_ban::maybe_elevate_for_tracey_ban(&config.tracey_ban) {
         std::process::exit(code);
     }

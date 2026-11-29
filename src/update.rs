@@ -87,7 +87,9 @@ impl Default for UpdateRemoteConfig {
     }
 }
 
-#[derive(Clone, Debug, Serialize, Deserialize)]
+/// Settings for the in-process update manager and for the trust key that
+/// every update path verifies against.
+#[derive(Clone, Serialize, Deserialize)]
 #[serde(default)]
 pub struct UpdateConfig {
     pub enabled: bool,
