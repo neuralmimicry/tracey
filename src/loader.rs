@@ -281,7 +281,8 @@ pub async fn run_loader(args: Vec<String>) -> Result<(), Box<dyn Error>> {
         config.loader.integrity_check_interval_ms,
     ));
     let mut stability_tick = tokio::time::interval(Duration::from_millis(1000));
-    let mut buf = vec![0u8; 4096];
+    // Sized for the largest UDP payload so gossip is never truncated (G07).
+    let mut buf = vec![0u8; crate::discovery::MAX_UDP_PAYLOAD];
     let mut backoff = Duration::from_millis(500);
     let mut last_sync_attempt: Option<(String, u64)> = None;
 
