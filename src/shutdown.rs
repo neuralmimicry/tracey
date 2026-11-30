@@ -2,6 +2,12 @@
 //!
 //! `Shutdown` is the trigger handle, while `ShutdownListener` provides an awaitable
 //! watcher clone for each task.
+//!
+//! [`TerminationSignals`] turns Ctrl-C and, on Unix, `SIGTERM` (what systemd
+//! sends on `stop` and what a supervisor sends during a handoff) into an
+//! orderly stop. Without it the process either ignored the cooperative
+//! trigger or died at once on `SIGTERM`, skipping the storage flush and
+//! TraceyBan cleanup (TRACEY-NMSTT-G08).
 
 use tokio::sync::watch;
 
@@ -36,6 +42,94 @@ impl ShutdownListener {
                 break;
             }
         }
+    }
+}
+
+/// Why a process is stopping.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Termination {
+    /// Ctrl-C / `SIGINT`.
+    Interrupt,
+    /// `SIGTERM`.
+    Terminate,
+    /// The cooperative [`Shutdown`] trigger fired, for example from a
+    /// supervisor handoff or an applied update.
+    Requested,
+}
+
+/// Process termination signal handlers.
+///
+/// Create it early: on Unix the `SIGTERM` handler is installed by
+/// [`TerminationSignals::install`], and until then `SIGTERM` keeps its default
+/// action of killing the process.
+pub struct TerminationSignals {
+    #[cfg(unix)]
+    terminate: Option<tokio::signal::unix::Signal>,
+}
+
+impl TerminationSignals {
+    /// Installs the handlers. Must be called inside a Tokio runtime.
+    pub fn install() -> Self {
+        #[cfg(unix)]
+        {
+            let terminate =
+                match tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate()) {
+                    Ok(signal) => Some(signal),
+                    Err(err) => {
+                        tracing::warn!(error = %err, "could not install SIGTERM handler");
+                        None
+                    }
+                };
+            Self { terminate }
+        }
+        #[cfg(not(unix))]
+        {
+            Self {}
+        }
+    }
+
+    /// Waits for Ctrl-C or `SIGTERM`.
+    pub async fn recv(&mut self) -> Termination {
+        #[cfg(unix)]
+        {
+            let terminate = async {
+                match self.terminate.as_mut() {
+                    Some(signal) => {
+                        signal.recv().await;
+                    }
+                    None => std::future::pending::<()>().await,
+                }
+            };
+            tokio::select! {
+                _ = ctrl_c_or_pending() => Termination::Interrupt,
+                _ = terminate => Termination::Terminate,
+            }
+        }
+        #[cfg(not(unix))]
+        {
+            ctrl_c_or_pending().await;
+            Termination::Interrupt
+        }
+    }
+}
+
+/// Resolves on Ctrl-C; never resolves if the handler cannot be installed,
+/// rather than reporting a Ctrl-C that did not happen.
+async fn ctrl_c_or_pending() {
+    if let Err(err) = tokio::signal::ctrl_c().await {
+        tracing::warn!(error = %err, "could not install Ctrl-C handler");
+        std::future::pending::<()>().await;
+    }
+}
+
+/// Waits for a termination signal or the cooperative shutdown trigger.
+pub async fn wait_for_termination(
+    signals: &mut TerminationSignals,
+    listener: &mut ShutdownListener,
+) -> Termination {
+    tokio::select! {
+        reason = signals.recv() => reason,
+        _ = listener.wait() => Termination::Requested,
     }
 }
 
@@ -81,5 +175,37 @@ mod tests {
             .await
             .expect("listener should complete after trigger")
             .expect("wait task should not panic");
+    }
+
+    #[tokio::test]
+    async fn cooperative_trigger_ends_the_wait() {
+        let (shutdown, mut listener) = Shutdown::new();
+        let mut signals = TerminationSignals::install();
+        shutdown.trigger();
+        let reason = tokio::time::timeout(
+            Duration::from_secs(1),
+            wait_for_termination(&mut signals, &mut listener),
+        )
+        .await
+        .expect("a requested shutdown must end the wait");
+        assert_eq!(reason, Termination::Requested);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn sigterm_is_caught_instead_of_killing_the_process() {
+        let (_shutdown, mut listener) = Shutdown::new();
+        let mut signals = TerminationSignals::install();
+        // SAFETY: getpid and kill have no memory-safety preconditions; the
+        // handler is installed above, so SIGTERM is delivered to it.
+        let rc = unsafe { libc::kill(libc::getpid(), libc::SIGTERM) };
+        assert_eq!(rc, 0);
+        let reason = tokio::time::timeout(
+            Duration::from_secs(2),
+            wait_for_termination(&mut signals, &mut listener),
+        )
+        .await
+        .expect("SIGTERM must end the wait");
+        assert_eq!(reason, Termination::Terminate);
     }
 }

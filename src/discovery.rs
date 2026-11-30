@@ -16,7 +16,6 @@ use serde_json::{Map, Value};
 use std::collections::{HashSet, VecDeque};
 use std::net::IpAddr;
 use std::time::Duration;
-use tokio::net::UdpSocket;
 
 const MAX_FUTURE_SKEW_MS: u64 = 30_000;
 const MAX_AGENT_ID_LEN: usize = 128;
@@ -109,13 +108,19 @@ pub async fn spawn_discovery(
         return Ok(());
     }
 
-    let socket = UdpSocket::bind(&config.bind_addr).await?;
+    // Retry while a previous core still holds the port during a handoff.
+    let socket = crate::bind::bind_udp(
+        &config.bind_addr,
+        crate::bind::BindRetry::HANDOFF,
+        &mut shutdown,
+    )
+    .await?;
     socket.set_broadcast(true)?;
 
     let announce_interval = Duration::from_millis(config.announce_interval_ms);
     let ttl = config.ttl_ms;
     let mut ticker = tokio::time::interval(announce_interval);
-    let mut buf = vec![0u8; 4096];
+    let mut buf = vec![0u8; MAX_UDP_PAYLOAD];
     let shared_key = derive_key(&config.shared_key);
     let discovery_targets = parse_discovery_targets(&config.broadcast_addr);
     let mut observed_peer_set: HashSet<String> = HashSet::new();

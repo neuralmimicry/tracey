@@ -23,6 +23,8 @@ Behaviour:
 - starts embedded collectors on supported systems
 - starts optional subsystems according to config
 - writes hand-off readiness when launched by supervisor or loader
+- stops in an orderly way on Ctrl-C, on `SIGTERM` (a systemd stop), and when its supervisor or loader requests shutdown through the shutdown token file: it triggers cooperative shutdown, waits `SHUTDOWN_GRACE` (2 s) for storage to flush and tasks to stop, then exits
+- if the status or discovery port is still held when it starts (the previous core during a hand-off), it retries the bind every 500 ms for up to 30 s instead of running without that surface
 - `--version` reports the runtime build version as `major.minor.build`; local source builds derive `build` from the git commit count so it increments on each commit
 
 ### 2. Supervisor mode: `tracey --supervisor`
@@ -39,6 +41,7 @@ Behaviour:
 - update requests are read from `update.update_dir/tracey.supervisor.request.json`
 - zero-downtime promotion waits for the new child to write the expected hand-off token before the old child is shut down
 - the child receives `TRACEY_SUPERVISED=1` plus shutdown and hand-off token paths in its environment
+- on Ctrl-C or `SIGTERM` the supervisor asks the child to shut down, waits up to `update.handoff_timeout_ms` for it to exit (then kills it), and exits
 
 ### 3. Loader mode: `tracey-loader`
 
@@ -56,6 +59,7 @@ Behaviour:
 - can promote locally staged updates handed to it by the core runtime
 - can synchronise newer production cores from peers
 - maintains rollback state during a probation window before redistributing the new core
+- on Ctrl-C or `SIGTERM` (a systemd stop) asks the core to shut down through its shutdown token, waits up to 5 s, and exits, so the core is never orphaned
 - records suspicious provider and artifact incidents into loader-threat state and exposes the current summary via `/loader/status`
 
 ### 4. Operator dashboard: `tracey --tui` / `tracey-top`
