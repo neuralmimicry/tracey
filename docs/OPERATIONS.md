@@ -106,6 +106,7 @@ Operational notes:
 - `tracey tracey-ban filters|actions` print the built-in filter and action catalogues without contacting the API
 - `tracey tracey-guard status` reads `/tracey_guard`
 - `tracey tracey-guard enable|disable|deep-dive|tmr|set-overhead|set-parallelism|force-scan` write `/control/tracey_guard`
+- write commands need a `tracey:control` token when auth is on: pass `--token`, set `TRACEY_STATUS_TOKEN`, or rely on the service's `auth.token.static_token`, which the CLI sends only to this node's own configured status address
 - `--addr`, `TRACEY_STATUS_ADDR`, `status.public_addr`, and `status.listen_addr` are resolved in that order
 - `--token`, `TRACEY_STATUS_TOKEN`, and `TRACEY_AUTH_BEARER` all provide the bearer token
 - local no-scheme targets default to `http://`; non-local no-scheme targets default to `https://`
@@ -183,7 +184,7 @@ Important operational notes:
 - followers may proxy `/status` to the elected proxy node
 - `/tracey_ban` returns TraceyBan jail state, active bans, and remote ban intelligence
 - `/tracey_guard/deepdive` currently returns the same snapshot shape as `/tracey_guard`
-- `/control/tracey_ban` and `/control/tracey_guard` are the endpoints used by the operator CLI
+- `/control/tracey_ban` and `/control/tracey_guard` are the endpoints used by the operator CLI. They always need a `tracey:control` bearer token when `auth.mode` is `token` or `oidc`, whatever `auth.protect_status` says, and with `auth.mode=off` they serve loopback callers only (`403` otherwise)
 - `/metrics` does not pass through OIDC route protection
 - `/prometheus/ingest` is authenticated by a shared-key request MAC rather than OIDC
 - the status snapshot includes posture and coordination plus optional Slurm, Continuum autoscaler/assessment/telemetry, the derived `continuum_loop`, loader-threat, and inferred location snapshots
@@ -562,9 +563,9 @@ The installer derives the effective `status.listen_addr` before writing or reusi
 
 A minimal production hardening pass should normally include all of the following.
 
-1. Rotate `discovery.shared_key` and `update.shared_key`, or disable those subsystems entirely.
+1. Rotate `discovery.shared_key`, and provision a separate random `update.shared_key` only on hosts that verify updates. Keep `loader.peer_sync_enabled` off unless every key holder is trusted to publish cores.
 2. Move `status.listen_addr` to loopback or place the service behind a trusted reverse proxy or service mesh.
-3. Enable OIDC if any status or OTLP surface is reachable by untrusted clients.
+3. Enable `token` or OIDC auth if any status or OTLP surface is reachable by untrusted clients. Control routes then always need a `tracey:control` token; `protect_status=false` only opens the read-only routes. With auth off, control routes answer loopback callers only.
 4. Decide whether synthetic sensors and TraceyGuard synthetic fallback are acceptable in the target environment.
 5. Disable Prometheus pertinent-log export if probing `https://prometheus.neuralmimicry.ai/-/ready` is not desired, or `http://prometheus.neuralmimicry.ai/-/ready` when using the installer-generated config.
 6. Review all TraceyBan action hooks as privileged code before enabling them.

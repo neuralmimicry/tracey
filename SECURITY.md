@@ -20,10 +20,12 @@ Tracey currently relies on three different trust patterns.
 
 Important defaults:
 
-- `auth.mode` defaults to `off`
-- `protect_status` defaults to `true`, but has no effect while auth mode is off
+- `auth.mode` defaults to `off`; an unknown mode is a config load error rather than a silent "off"
+- `protect_status` defaults to `true`, but has no effect while auth mode is off. Setting it to `false` opens only the read-only status routes
 - `protect_otlp_http` defaults to `true`, but again only matters once auth mode is enabled
 - `protect_otlp_grpc` defaults to `false`
+
+Control routes (`/control/tracey_ban`, `/control/tracey_guard`) are gated separately and no `protect_*` flag opens them. With token or OIDC auth they always require `tracey:control`; with auth off they answer loopback callers only. Control handlers authorise the caller before parsing the request body.
 
 When auth is enabled, the gate no longer treats every authenticated token as equivalent. It resolves the shared `service_access.tracey` claim and enforces:
 
@@ -136,14 +138,15 @@ These are the most important code-backed caveats.
 
 `status.enabled` defaults to true, `status.listen_addr` defaults to `0.0.0.0:48000`, and `auth.mode` defaults to `off`.
 
-That means the following routes are open by default unless you add network controls or enable token or OIDC auth:
+That means the following read-only routes are open by default unless you add network controls or enable token or OIDC auth:
 
 - `/status`
 - `/health`
 - `/ready`
 - `/tracey_guard`
 - `/tracey_guard/deepdive`
-- `/control/tracey_guard`
+
+With auth off, `/control/tracey_ban` and `/control/tracey_guard` answer loopback callers only. Any local user on the host can still reach them, so enable token or OIDC auth on shared hosts.
 
 If that is unacceptable in your environment, move the bind address to loopback immediately or place the service behind a reverse proxy or service mesh with transport security and authentication.
 

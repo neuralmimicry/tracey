@@ -1,6 +1,18 @@
 //! Authentication gates for HTTP and gRPC endpoints.
 //!
 //! Supports disabled mode, shared token introspection, and OIDC JWT validation.
+//!
+//! # Control routes
+//!
+//! A requirement at the `control` level (ban/unban, TraceyGuard controls) is
+//! never opened by a `protect_*` flag (TRACEY-NMSTT-G02):
+//!
+//! - with `auth.mode` `token` or `oidc`, the caller must present a bearer token
+//!   whose identity holds `tracey:control`, even when `protect_status=false`;
+//! - with `auth.mode=off`, only loopback callers are served, so a local
+//!   operator can still use the CLI while remote callers get `403`.
+//!
+//! `protect_status=false` therefore opens only the read-only status routes.
 
 use crate::config::{AuthConfig, OidcAuthConfig, TokenAuthConfig};
 use axum::http::{HeaderMap, StatusCode};
@@ -8,6 +20,7 @@ use jsonwebtoken::jwk::JwkSet;
 use jsonwebtoken::{Algorithm, DecodingKey, Validation, decode, decode_header};
 use serde_json::Value;
 use std::collections::{HashMap, HashSet};
+use std::net::SocketAddr;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 use tokio::sync::RwLock;
@@ -387,6 +400,12 @@ impl AccessRequirement {
     pub const fn tracey_control() -> Self {
         Self::new("tracey", SERVICE_ACCESS_CONTROL)
     }
+
+    /// True for requirements that change runtime state at the `control` level.
+    /// These ignore the per-surface `protect_*` flags.
+    pub fn is_control(&self) -> bool {
+        access_at_least(self.access_level, SERVICE_ACCESS_CONTROL)
+    }
 }
 
 #[derive(Clone)]
@@ -424,6 +443,9 @@ impl AuthSystem {
     }
 
     /// Gate for status endpoints.
+    ///
+    /// `protect_status` applies to read-only requirements only; control
+    /// requirements on the same surface are always enforced.
     pub fn status_gate(&self) -> AuthGate {
         AuthGate::new(
             self.mode,
@@ -477,12 +499,27 @@ impl AuthGate {
         }
     }
 
+    /// Authorises an HTTP request for `requirement`.
+    ///
+    /// `remote` is the peer address of the connection, when the server
+    /// records it. It decides control access in `auth.mode=off`, where only
+    /// loopback callers may use control routes; an unknown peer is treated
+    /// as remote.
     pub async fn authorize_http(
         &self,
         headers: &HeaderMap,
         requirement: AccessRequirement,
+        remote: Option<SocketAddr>,
     ) -> Result<(), StatusCode> {
-        if !self.enabled || self.mode == AuthMode::Off {
+        if requirement.is_control() {
+            if self.mode == AuthMode::Off {
+                return if remote.is_some_and(|addr| addr.ip().is_loopback()) {
+                    Ok(())
+                } else {
+                    Err(StatusCode::FORBIDDEN)
+                };
+            }
+        } else if !self.enabled || self.mode == AuthMode::Off {
             return Ok(());
         }
         let token = headers
@@ -533,7 +570,13 @@ impl AuthGate {
         metadata: &tonic::metadata::MetadataMap,
         requirement: AccessRequirement,
     ) -> Result<(), tonic::Status> {
-        if !self.enabled || self.mode == AuthMode::Off {
+        if requirement.is_control() {
+            if self.mode == AuthMode::Off {
+                return Err(tonic::Status::permission_denied(
+                    "control requires authentication",
+                ));
+            }
+        } else if !self.enabled || self.mode == AuthMode::Off {
             return Ok(());
         }
         let token = metadata

@@ -1040,7 +1040,7 @@ async fn otlp_http_handler(
     }
     if let Err(code) = state
         .auth
-        .authorize_http(&headers, AccessRequirement::tracey_use())
+        .authorize_http(&headers, AccessRequirement::tracey_use(), remote_addr)
         .await
     {
         observe_otlp_http_request(

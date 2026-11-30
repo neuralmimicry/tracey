@@ -582,10 +582,19 @@ Important behaviour:
 
 | Field | Default | Notes |
 | --- | --- | --- |
-| `auth.mode` | `off` | Supported modes are effectively `off` and `oidc`. Any other string falls back to `off`. |
-| `auth.protect_status` | `true` | Only meaningful when `auth.mode=oidc`. |
-| `auth.protect_otlp_http` | `true` | Only meaningful when `auth.mode=oidc`. |
-| `auth.protect_otlp_grpc` | `false` | Only meaningful when `auth.mode=oidc`. |
+| `auth.mode` | `off` | `off`, `token` or `oidc` (case-insensitive). Any other value is a load error. |
+| `auth.protect_status` | `true` | When `auth.mode` is `token` or `oidc`, `false` opens the read-only status routes (`/status`, `/health`, `/ready`, `/tracey_ban`, `/tracey_guard`, `/probe_watch`) without a token. It never opens control routes. |
+| `auth.protect_otlp_http` | `true` | Requires a `tracey:use` token on OTLP/HTTP ingest when auth is on. |
+| `auth.protect_otlp_grpc` | `false` | Requires a `tracey:use` token on OTLP/gRPC ingest when auth is on. |
+| `auth.token.session_url` | `null` | Central session endpoint used to resolve bearer tokens in `token` mode. |
+| `auth.token.static_token` | `null` | Service token accepted in `token` mode; it resolves to an admin identity with `tracey:control`. |
+
+Control routes (`POST /control/tracey_ban`, `POST /control/tracey_guard`) have their own gate, which no `protect_*` flag relaxes:
+
+- with `auth.mode` `token` or `oidc`, a bearer token whose identity holds `tracey:control` is always required; a missing or invalid token gets `401` and an insufficient one `403`
+- with `auth.mode=off`, only loopback callers (`127.0.0.1`, `::1`) are served and every other caller gets `403`, so a local operator can still use the CLI
+
+The `tracey` CLI sends `--token`, `TRACEY_STATUS_TOKEN` or `TRACEY_AUTH_BEARER` when given. Otherwise it sends the service's own `auth.token.static_token`, but only to this node's configured status address, never to an `--addr` or `TRACEY_STATUS_ADDR` override.
 
 ### OIDC settings
 
@@ -871,6 +880,8 @@ The code supports both `TRACEY_*` and `NM_*` aliases for many settings. Coverage
 ### Auth and OIDC
 
 - `TRACEY_AUTH_MODE`
+- `TRACEY_AUTH_SESSION_URL` (alias `NM_TRACEY_AUTH_SESSION_URL`)
+- `TRACEY_AUTH_TOKEN` (alias `NM_TRACEY_AUTH_TOKEN`)
 - `TRACEY_OIDC_PROTECT_STATUS`
 - `TRACEY_OIDC_PROTECT_OTLP_HTTP`
 - `TRACEY_OIDC_PROTECT_OTLP_GRPC`

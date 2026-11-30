@@ -153,7 +153,8 @@ The main `tracey` binary also exposes a lightweight operator CLI that talks to t
 Operator CLI notes:
 
 - `--addr`, `TRACEY_STATUS_ADDR`, `status.public_addr`, and `status.listen_addr` are resolved in that order
-- `--token`, `TRACEY_STATUS_TOKEN`, and `TRACEY_AUTH_BEARER` all provide the bearer token for protected status/control routes
+- `--token`, `TRACEY_STATUS_TOKEN`, and `TRACEY_AUTH_BEARER` all provide the bearer token for protected status/control routes; without them the CLI sends the service's `auth.token.static_token`, but only to this node's own configured status address
+- control routes always need a `tracey:control` token when auth is on, even with `auth.protect_status=false`; with auth off they serve loopback callers only
 - loopback-like addresses without a scheme default to `http://`; non-local addresses default to `https://`
 - listener binds such as `0.0.0.0:48000` and `[::]:48000` are rewritten to loopback for local CLI use
 - `--json` prints the raw API payload for scripting or troubleshooting
