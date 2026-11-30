@@ -1341,6 +1341,12 @@ impl Config {
         ]) {
             self.loader.rollback_window_ms = value;
         }
+        if let Some(value) = env_bool_any(&[
+            "TRACEY_LOADER_PEER_SYNC_ENABLED",
+            "NM_LOADER_PEER_SYNC_ENABLED",
+        ]) {
+            self.loader.peer_sync_enabled = value;
+        }
 
         if let Some(value) = env_bool_any(&["TRACEY_GUARD_ENABLED", "NM_TRACEY_GUARD_ENABLED"]) {
             self.tracey_guard.enabled = value;
@@ -2259,6 +2265,12 @@ impl Default for ContinuumAssessmentConfig {
 #[serde(default)]
 pub struct LoaderConfig {
     pub enabled: bool,
+    /// Pull newer cores from peer loaders and serve this node's core to them.
+    ///
+    /// Off by default (TRACEY-NMSTT-G01). When on, the loader refuses to start
+    /// unless `update.shared_key` holds an operator-provisioned trust key; see
+    /// [`crate::update::TrustKey::from_config`].
+    pub peer_sync_enabled: bool,
     pub state_dir: PathBuf,
     pub discovery_bind_addr: String,
     pub discovery_broadcast_addr: String,
@@ -2279,6 +2291,7 @@ impl Default for LoaderConfig {
     fn default() -> Self {
         Self {
             enabled: true,
+            peer_sync_enabled: false,
             state_dir: PathBuf::from("loader"),
             discovery_bind_addr: "0.0.0.0:47989".to_string(),
             discovery_broadcast_addr: "255.255.255.255:47989".to_string(),

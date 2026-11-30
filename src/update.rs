@@ -1,7 +1,29 @@
 //! OTA update staging, signature verification, and supervised handoff.
 //!
 //! Update bundles are verified with keyed BLAKE3 signatures before activation.
+//!
+//! # Trust model
+//!
+//! A bundle that arrives from outside the running process (a peer loader, the
+//! update directory, or a remote update server) is only ever verified with an
+//! operator-provisioned [`TrustKey`]. A trust key is the configured
+//! `update.shared_key` after [`TrustKey::from_config`] has checked that it:
+//!
+//! - is set, and at least [`MIN_TRUST_KEY_LEN`] bytes long;
+//! - is not a value published in this repository (the old built-in default,
+//!   documentation examples, or test fixtures, see [`TrustKeyError::Published`]);
+//! - is not reused from `discovery.shared_key` or `auth.token.static_token`.
+//!
+//! The signature is checked over the exact bytes that are later executed: the
+//! verified bytes are written to a private staging file, and that file is
+//! hashed again immediately before it is started ([`reverify_staged_binary`]).
+//!
+//! The keyed BLAKE3 scheme is symmetric, so every holder of the trust key can
+//! also sign. Keep the key off hosts that do not need to verify updates, and
+//! keep loader peer distribution (`loader.peer_sync_enabled`) off unless every
+//! host that holds the key is trusted to publish cores.
 
+use crate::config::Config;
 use crate::event::now_ms;
 use crate::peer_compat::{self, SchemaField};
 use crate::shutdown::{Shutdown, ShutdownListener};
@@ -14,6 +36,172 @@ use std::str::FromStr;
 use std::time::Duration;
 use tokio::fs;
 use tokio::process::Command;
+
+/// The placeholder that older releases shipped as the default
+/// `update.shared_key` and `discovery.shared_key`. It is public, so it is
+/// never accepted as a [`TrustKey`].
+pub const PLACEHOLDER_SHARED_KEY: &str = "tracey-dev-key-change-me";
+
+/// A key that is deliberately published in this repository so that the test
+/// suite can prove published keys are refused. It must never be configured.
+pub const PUBLISHED_TEST_FIXTURE_KEY: &str = "tracey-published-test-fixture-key-0123456789";
+
+/// Minimum length, in bytes, of an operator-provisioned trust key.
+///
+/// 32 bytes of random text (for example `openssl rand -hex 32`, which gives
+/// 64 hex characters) is the intended input.
+pub const MIN_TRUST_KEY_LEN: usize = 32;
+
+/// Minimum number of distinct bytes in a trust key; rejects `aaaa...`-style
+/// keys that pass the length check but carry almost no entropy.
+const MIN_TRUST_KEY_DISTINCT_BYTES: usize = 8;
+
+/// Values that appear in this repository's defaults, docs, scripts and tests.
+/// Compared case-insensitively after trimming.
+const PUBLISHED_KEYS: &[&str] = &[
+    PLACEHOLDER_SHARED_KEY,
+    PUBLISHED_TEST_FIXTURE_KEY,
+    "rotate-this-key",
+    "replace-this-key",
+    "test-shared-key",
+    "loader-test-key",
+    "shared-key",
+    "static-secret",
+    "another-secret",
+    "fuzz-key",
+];
+
+/// Fragments that mark a value copied from documentation rather than
+/// generated. A key containing any of them is refused.
+const PUBLISHED_KEY_MARKERS: &[&str] = &[
+    "change-me",
+    "changeme",
+    "change_me",
+    "rotate-this",
+    "replace-this",
+    "replace-me",
+    "tracey-dev-key",
+    "published-test-fixture",
+];
+
+/// Why a configured value cannot be used as an update trust key.
+///
+/// The messages never include the key itself.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum TrustKeyError {
+    /// `update.shared_key` is empty or unset.
+    Missing,
+    /// The key is published in this repository (built-in default, docs
+    /// example, or test fixture), so anyone can sign with it.
+    Published,
+    /// The key is shorter than [`MIN_TRUST_KEY_LEN`] bytes.
+    TooShort { len: usize },
+    /// The key uses fewer than eight distinct bytes.
+    LowEntropy,
+    /// The key is the same value as another, more widely shared secret.
+    Reused { field: &'static str },
+}
+
+impl fmt::Display for TrustKeyError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Missing => f.write_str(
+                "update.shared_key (TRACEY_UPDATE_SHARED_KEY) is not set; provision a random key of at least 32 bytes",
+            ),
+            Self::Published => f.write_str(
+                "update.shared_key is a value published in the Tracey repository (default, docs example or test fixture); provision a random key",
+            ),
+            Self::TooShort { len } => write!(
+                f,
+                "update.shared_key is {len} bytes; at least {MIN_TRUST_KEY_LEN} random bytes are required"
+            ),
+            Self::LowEntropy => f.write_str(
+                "update.shared_key has too few distinct characters to be a random key",
+            ),
+            Self::Reused { field } => write!(
+                f,
+                "update.shared_key must not reuse {field}; provision a dedicated update key"
+            ),
+        }
+    }
+}
+
+impl std::error::Error for TrustKeyError {}
+
+/// An operator-provisioned key that update artefacts from outside the process
+/// must be signed with.
+///
+/// It can only be built through [`TrustKey::new`] or
+/// [`TrustKey::from_config`], so holding one proves that the published,
+/// short and reused keys were refused. `Debug` never prints the key.
+#[derive(Clone)]
+pub struct TrustKey(String);
+
+impl TrustKey {
+    /// Validates a raw key: set, not published, long and varied enough.
+    pub fn new(raw: &str) -> Result<Self, TrustKeyError> {
+        let key = raw.trim();
+        if key.is_empty() {
+            return Err(TrustKeyError::Missing);
+        }
+        let lowered = key.to_ascii_lowercase();
+        if PUBLISHED_KEYS
+            .iter()
+            .any(|published| lowered == published.to_ascii_lowercase())
+            || PUBLISHED_KEY_MARKERS
+                .iter()
+                .any(|marker| lowered.contains(marker))
+        {
+            return Err(TrustKeyError::Published);
+        }
+        if key.len() < MIN_TRUST_KEY_LEN {
+            return Err(TrustKeyError::TooShort { len: key.len() });
+        }
+        let distinct = key.bytes().collect::<std::collections::HashSet<u8>>().len();
+        if distinct < MIN_TRUST_KEY_DISTINCT_BYTES {
+            return Err(TrustKeyError::LowEntropy);
+        }
+        Ok(Self(key.to_string()))
+    }
+
+    /// Builds the trust key from `update.shared_key` and refuses a key that
+    /// reuses `discovery.shared_key` or `auth.token.static_token`.
+    ///
+    /// The discovery key MACs gossip that every node sends, and the static
+    /// token travels in HTTP headers; neither may double as the key that
+    /// authorises executable code.
+    pub fn from_config(config: &Config) -> Result<Self, TrustKeyError> {
+        let key = Self::new(&config.update.shared_key)?;
+        if config.discovery.shared_key.trim() == key.0 {
+            return Err(TrustKeyError::Reused {
+                field: "discovery.shared_key",
+            });
+        }
+        if config
+            .auth
+            .token
+            .static_token
+            .as_deref()
+            .map(str::trim)
+            .is_some_and(|token| token == key.0)
+        {
+            return Err(TrustKeyError::Reused {
+                field: "auth.token.static_token",
+            });
+        }
+        Ok(key)
+    }
+
+    pub(crate) fn expose(&self) -> &str {
+        &self.0
+    }
+}
+
+impl fmt::Debug for TrustKey {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("TrustKey(<redacted>)")
+    }
+}
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "lowercase")]
@@ -98,6 +286,11 @@ pub struct UpdateConfig {
     pub signature_name: String,
     pub metadata_name: String,
     pub local_channel: UpdateChannel,
+    /// Operator-provisioned update trust key (`TRACEY_UPDATE_SHARED_KEY`).
+    ///
+    /// Empty by default. The update manager, staged loader/supervisor
+    /// handoffs and loader peer sync all refuse to run until it holds a
+    /// random key that [`TrustKey::from_config`] accepts.
     pub shared_key: String,
     pub poll_interval_ms: u64,
     pub handoff_timeout_ms: u64,
@@ -113,7 +306,7 @@ impl Default for UpdateConfig {
             signature_name: "tracey.update.sig".to_string(),
             metadata_name: "tracey.update.meta.json".to_string(),
             local_channel: UpdateChannel::Production,
-            shared_key: "tracey-dev-key-change-me".to_string(),
+            shared_key: String::new(),
             poll_interval_ms: 5000,
             handoff_timeout_ms: 10_000,
             remote: UpdateRemoteConfig::default(),
@@ -143,6 +336,7 @@ pub struct UpdateRecord {
 
 pub struct UpdateManager {
     config: UpdateConfig,
+    trust_key: Result<TrustKey, TrustKeyError>,
     shutdown: Shutdown,
     storage: Storage,
     shutdown_listener: ShutdownListener,
@@ -151,8 +345,13 @@ pub struct UpdateManager {
 
 impl UpdateManager {
     /// Creates an update manager bound to governance and shutdown channels.
+    ///
+    /// `trust_key` is the result of [`TrustKey::from_config`]; when it is an
+    /// error and the manager is enabled, [`UpdateManager::run`] refuses to
+    /// start rather than verify bundles with a weak or published key.
     pub fn new(
         config: UpdateConfig,
+        trust_key: Result<TrustKey, TrustKeyError>,
         shutdown: Shutdown,
         storage: Storage,
         shutdown_listener: ShutdownListener,
@@ -160,6 +359,7 @@ impl UpdateManager {
     ) -> Self {
         Self {
             config,
+            trust_key,
             shutdown,
             storage,
             shutdown_listener,
@@ -174,11 +374,16 @@ impl UpdateManager {
             return;
         }
 
-        if self.config.shared_key == "tracey-dev-key-change-me" {
-            tracing::warn!(
-                "update shared_key is using the default value; rotate it before production"
-            );
-        }
+        let trust_key = match &self.trust_key {
+            Ok(key) => key.clone(),
+            Err(err) => {
+                tracing::error!(
+                    error = %err,
+                    "update manager refused to start: no usable update trust key"
+                );
+                return;
+            }
+        };
 
         let mut ticker = tokio::time::interval(Duration::from_millis(self.config.poll_interval_ms));
         loop {
@@ -190,7 +395,7 @@ impl UpdateManager {
                     if !self.is_update_enabled().await {
                         continue;
                     }
-                    if let Err(err) = self.check_once().await {
+                    if let Err(err) = self.check_once(&trust_key).await {
                         tracing::warn!("update check failed: {}", err);
                     }
                 }
@@ -203,7 +408,7 @@ impl UpdateManager {
         state.update_enabled
     }
 
-    async fn check_once(&mut self) -> Result<(), UpdateError> {
+    async fn check_once(&mut self, trust_key: &TrustKey) -> Result<(), UpdateError> {
         let update_dir = &self.config.update_dir;
         fs::create_dir_all(update_dir)
             .await
@@ -226,12 +431,8 @@ impl UpdateManager {
             .await
             .map_err(UpdateError::Io)?;
         let bundle_bytes = fs::read(&bundle_path).await.map_err(UpdateError::Io)?;
-        let metadata = verify_signed_artifacts(
-            &metadata_bytes,
-            &bundle_bytes,
-            signature.trim(),
-            &self.config.shared_key,
-        )?;
+        let metadata =
+            verify_trusted_artifacts(&metadata_bytes, &bundle_bytes, signature.trim(), trust_key)?;
 
         if metadata.os != std::env::consts::OS || metadata.arch != std::env::consts::ARCH {
             self.record(UpdateRecord {
@@ -262,7 +463,10 @@ impl UpdateManager {
             return Ok(());
         }
 
-        let binary_path = stage_binary(update_dir, &bundle_path).await?;
+        // Stage the bytes that were verified, not a fresh read of the bundle
+        // file, so a swap after verification cannot change what runs.
+        let binary_path = stage_binary(update_dir, &bundle_bytes).await?;
+        reverify_staged_binary(&binary_path, &metadata.blake3).await?;
 
         if std::env::var("TRACEY_SUPERVISED").is_ok() {
             supervisor::write_update_request(update_dir, &binary_path, &metadata, signature.trim())
@@ -463,6 +667,24 @@ pub(crate) fn verify_signed_artifacts(
     Ok(metadata)
 }
 
+/// Verifies an artefact that came from outside this process (a peer, the
+/// update directory, or a remote server) against the operator trust key.
+///
+/// This is the only verification entry point for artefacts that will be
+/// executed; the `&str` variant above is kept for the loader's own at-rest
+/// seal on the locally installed core.
+pub(crate) fn verify_trusted_artifacts(
+    metadata_bytes: &[u8],
+    bundle_bytes: &[u8],
+    signature: &str,
+    trust_key: &TrustKey,
+) -> Result<UpdateMetadata, UpdateError> {
+    if signature.trim().is_empty() {
+        return Err(UpdateError::Signature("missing signature".to_string()));
+    }
+    verify_signed_artifacts(metadata_bytes, bundle_bytes, signature, trust_key.expose())
+}
+
 fn parse_update_metadata_lossy(metadata_bytes: &[u8]) -> Result<(UpdateMetadata, f64), String> {
     let root = peer_compat::parse_bytes(metadata_bytes).map_err(|err| err.to_string())?;
     let fields = [
@@ -589,6 +811,8 @@ pub fn run_sign_update(args: &[String]) -> Result<(), String> {
     let key = key
         .or_else(|| std::env::var("TRACEY_UPDATE_KEY").ok())
         .ok_or_else(|| "missing --key or TRACEY_UPDATE_KEY".to_string())?;
+    // Refuse to produce bundles that every Tracey checkout could forge.
+    let key = TrustKey::new(&key).map_err(|err| format!("refusing to sign: {err}"))?;
     let channel = channel
         .map(|value| UpdateChannel::from_str(&value))
         .transpose()?
@@ -607,7 +831,7 @@ pub fn run_sign_update(args: &[String]) -> Result<(), String> {
     let bundle_out = out_dir.join("tracey.update");
 
     std::fs::write(&metadata_path, &metadata_bytes).map_err(|err| err.to_string())?;
-    let signature = sign_metadata_bytes(&metadata_bytes, &bundle_bytes, &key);
+    let signature = sign_metadata_bytes(&metadata_bytes, &bundle_bytes, key.expose());
     std::fs::write(&signature_path, signature.as_bytes()).map_err(|err| err.to_string())?;
     std::fs::copy(&bundle_path, &bundle_out).map_err(|err| err.to_string())?;
 
@@ -649,27 +873,82 @@ async fn wait_for_handoff(path: &Path, token: &str, timeout_ms: u64) -> bool {
     }
 }
 
+/// Writes already-verified bundle bytes to `update_dir/tracey.next`.
 pub(crate) async fn stage_binary(
     update_dir: &Path,
-    bundle_path: &Path,
+    verified_bytes: &[u8],
 ) -> Result<PathBuf, UpdateError> {
-    let staged = update_dir.join("tracey.next");
-    fs::copy(bundle_path, &staged)
+    stage_verified_bytes(update_dir, "tracey.next", verified_bytes)
         .await
-        .map_err(UpdateError::Io)?;
+        .map_err(UpdateError::Io)
+}
+
+/// Writes verified bytes to `dir/name` as an owner-only executable.
+///
+/// The directory is created owner-only (0700 on Unix) if it does not exist,
+/// and the file is written to a fresh temporary name, flushed, and renamed
+/// into place, so the staged path never holds partial or foreign content.
+pub(crate) async fn stage_verified_bytes(
+    dir: &Path,
+    name: &str,
+    verified_bytes: &[u8],
+) -> std::io::Result<PathBuf> {
+    ensure_private_dir(dir).await?;
+    let staged = dir.join(name);
+    let tmp = dir.join(format!(".{name}.{}.tmp", generate_token()));
+    let bytes = verified_bytes.to_vec();
+    let tmp_for_write = tmp.clone();
+    tokio::task::spawn_blocking(move || -> std::io::Result<()> {
+        use std::io::Write;
+        let mut options = std::fs::OpenOptions::new();
+        options.write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            options.mode(0o700);
+        }
+        let mut file = options.open(&tmp_for_write)?;
+        file.write_all(&bytes)?;
+        file.sync_all()
+    })
+    .await
+    .map_err(std::io::Error::other)??;
+    if let Err(err) = fs::rename(&tmp, &staged).await {
+        let _ = fs::remove_file(&tmp).await;
+        return Err(err);
+    }
+    Ok(staged)
+}
+
+/// Creates `dir` if needed and restricts it to its owner on Unix.
+pub(crate) async fn ensure_private_dir(dir: &Path) -> std::io::Result<()> {
+    fs::create_dir_all(dir).await?;
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
-        let mut perms = fs::metadata(&staged)
-            .await
-            .map_err(UpdateError::Io)?
-            .permissions();
-        perms.set_mode(0o755);
-        fs::set_permissions(&staged, perms)
-            .await
-            .map_err(UpdateError::Io)?;
+        fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700)).await?;
     }
-    Ok(staged)
+    Ok(())
+}
+
+/// Re-hashes a staged binary immediately before it is executed and checks it
+/// against the BLAKE3 digest from the signed metadata.
+///
+/// The digest is covered by the verified signature, so a match proves the
+/// file holds exactly the signed bytes.
+pub(crate) async fn reverify_staged_binary(
+    path: &Path,
+    expected_blake3: &str,
+) -> Result<(), UpdateError> {
+    let bytes = fs::read(path).await.map_err(UpdateError::Io)?;
+    let actual = to_hex(blake3::hash(&bytes).as_bytes());
+    if !constant_time_eq(&actual, expected_blake3.trim()) {
+        return Err(UpdateError::Signature(format!(
+            "staged binary {} changed after verification",
+            path.display()
+        )));
+    }
+    Ok(())
 }
 
 async fn archive_update(
@@ -729,7 +1008,7 @@ pub(crate) fn constant_time_eq(a: &str, b: &str) -> bool {
     diff == 0
 }
 
-fn generate_token() -> String {
+pub(crate) fn generate_token() -> String {
     let seed = format!(
         "{}:{}:{:?}",
         now_ms(),
@@ -791,8 +1070,297 @@ impl std::fmt::Display for UpdateError {
 impl std::error::Error for UpdateError {}
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
+
+    /// A fresh random-looking key per call, standing in for an
+    /// operator-provisioned key. Tests never use a fixed key literal that
+    /// could pass validation, because a literal in this repo is published.
+    pub(crate) fn operator_key() -> String {
+        static COUNTER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        let nonce = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_nanos();
+        let seed = format!(
+            "{nonce}:{}:{}",
+            std::process::id(),
+            COUNTER.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+        );
+        to_hex(blake3::hash(seed.as_bytes()).as_bytes())
+    }
+
+    fn signed_bundle(key: &str, bundle: &[u8]) -> (Vec<u8>, String) {
+        let metadata = build_metadata(
+            "9.9.9",
+            std::env::consts::OS,
+            std::env::consts::ARCH,
+            bundle,
+            UpdateChannel::Production,
+        );
+        let metadata_bytes = serialize_metadata(&metadata).expect("metadata serializes");
+        let signature = sign_metadata_bytes(&metadata_bytes, bundle, key);
+        (metadata_bytes, signature)
+    }
+
+    fn config_with_update_key(key: &str) -> Config {
+        let mut config = Config::default();
+        config.update.shared_key = key.to_string();
+        config.discovery.shared_key = operator_key();
+        config
+    }
+
+    #[test]
+    fn trust_key_accepts_operator_key() {
+        let key = operator_key();
+        assert!(TrustKey::new(&key).is_ok());
+        assert!(TrustKey::from_config(&config_with_update_key(&key)).is_ok());
+    }
+
+    #[test]
+    fn trust_key_refuses_repo_published_keys() {
+        for key in [
+            PLACEHOLDER_SHARED_KEY,
+            PUBLISHED_TEST_FIXTURE_KEY,
+            "TRACEY-DEV-KEY-CHANGE-ME",
+            "rotate-this-key",
+            "replace-this-key",
+            "rotate-this-key-before-production-0123456789abcdef",
+            "tracey-dev-key-change-me-but-longer-0123456789",
+        ] {
+            assert_eq!(
+                TrustKey::new(key).unwrap_err(),
+                TrustKeyError::Published,
+                "{key} must be refused"
+            );
+        }
+    }
+
+    #[test]
+    fn trust_key_refuses_missing_short_and_low_entropy_keys() {
+        assert_eq!(TrustKey::new("   ").unwrap_err(), TrustKeyError::Missing);
+        assert_eq!(
+            TrustKey::new("abc123").unwrap_err(),
+            TrustKeyError::TooShort { len: 6 }
+        );
+        assert_eq!(
+            TrustKey::new(&"ab".repeat(32)).unwrap_err(),
+            TrustKeyError::LowEntropy
+        );
+    }
+
+    #[test]
+    fn trust_key_refuses_reused_secrets() {
+        let key = operator_key();
+        let mut config = config_with_update_key(&key);
+        config.discovery.shared_key = key.clone();
+        assert_eq!(
+            TrustKey::from_config(&config).unwrap_err(),
+            TrustKeyError::Reused {
+                field: "discovery.shared_key"
+            }
+        );
+
+        let mut config = config_with_update_key(&key);
+        config.auth.token.static_token = Some(key.clone());
+        assert_eq!(
+            TrustKey::from_config(&config).unwrap_err(),
+            TrustKeyError::Reused {
+                field: "auth.token.static_token"
+            }
+        );
+    }
+
+    #[test]
+    fn default_config_has_no_trust_key() {
+        assert_eq!(
+            TrustKey::from_config(&Config::default()).unwrap_err(),
+            TrustKeyError::Missing
+        );
+    }
+
+    #[test]
+    fn trust_key_never_prints_the_key() {
+        let key = operator_key();
+        let trust = TrustKey::new(&key).unwrap();
+        assert!(!format!("{trust:?}").contains(&key));
+        for err in [
+            TrustKeyError::Missing,
+            TrustKeyError::Published,
+            TrustKeyError::TooShort { len: 3 },
+            TrustKeyError::LowEntropy,
+            TrustKeyError::Reused {
+                field: "discovery.shared_key",
+            },
+        ] {
+            assert!(!err.to_string().contains(&key));
+        }
+    }
+
+    #[test]
+    fn bundle_signed_with_repo_key_is_refused() {
+        // An attacker who has only this repository can sign with the old
+        // built-in default or with any key in the test suite.
+        let bundle = b"#!/bin/sh\necho attacker\n";
+        let operator = TrustKey::new(&operator_key()).unwrap();
+        for repo_key in [PLACEHOLDER_SHARED_KEY, PUBLISHED_TEST_FIXTURE_KEY] {
+            let (metadata, signature) = signed_bundle(repo_key, bundle);
+            let err = verify_trusted_artifacts(&metadata, bundle, &signature, &operator)
+                .expect_err("repo-key signature must not verify");
+            assert!(matches!(err, UpdateError::Signature(_)), "{err}");
+            assert!(
+                TrustKey::new(repo_key).is_err(),
+                "repo key must not become a trust key"
+            );
+        }
+    }
+
+    #[test]
+    fn trusted_verification_refuses_tampering_and_missing_signature() {
+        let key = operator_key();
+        let operator = TrustKey::new(&key).unwrap();
+        let bundle = b"tracey-core-bytes".to_vec();
+        let (metadata, signature) = signed_bundle(&key, &bundle);
+        assert!(verify_trusted_artifacts(&metadata, &bundle, &signature, &operator).is_ok());
+
+        let mut tampered = bundle.clone();
+        tampered[0] ^= 0x01;
+        assert!(verify_trusted_artifacts(&metadata, &tampered, &signature, &operator).is_err());
+
+        let other = TrustKey::new(&operator_key()).unwrap();
+        assert!(verify_trusted_artifacts(&metadata, &bundle, &signature, &other).is_err());
+
+        assert!(matches!(
+            verify_trusted_artifacts(&metadata, &bundle, "  ", &operator),
+            Err(UpdateError::Signature(_))
+        ));
+    }
+
+    #[test]
+    fn run_sign_update_refuses_published_and_weak_keys() {
+        let dir = test_dir("sign-refuse");
+        std::fs::create_dir_all(&dir).expect("create test dir");
+        let bundle = dir.join("tracey.bin");
+        std::fs::write(&bundle, b"binary-payload").expect("write bundle");
+        for key in [PLACEHOLDER_SHARED_KEY, PUBLISHED_TEST_FIXTURE_KEY, "short"] {
+            let args = vec![
+                "--bundle".to_string(),
+                bundle.display().to_string(),
+                "--version".to_string(),
+                "1.2.3".to_string(),
+                "--out".to_string(),
+                dir.display().to_string(),
+                "--key".to_string(),
+                key.to_string(),
+            ];
+            let err = run_sign_update(&args).expect_err("weak key must be refused");
+            assert!(err.starts_with("refusing to sign"), "{err}");
+        }
+        assert!(!dir.join("tracey.update.sig").exists());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn staged_bytes_are_private_and_swaps_are_detected() {
+        let dir = test_dir("stage");
+        let bytes = b"verified-core".to_vec();
+        let digest = to_hex(blake3::hash(&bytes).as_bytes());
+        let staged = stage_verified_bytes(&dir.join("staging"), "core", &bytes)
+            .await
+            .expect("stage verified bytes");
+        assert_eq!(std::fs::read(&staged).unwrap(), bytes);
+        reverify_staged_binary(&staged, &digest)
+            .await
+            .expect("unchanged staged file verifies");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let file_mode = std::fs::metadata(&staged).unwrap().permissions().mode();
+            let dir_mode = std::fs::metadata(dir.join("staging"))
+                .unwrap()
+                .permissions()
+                .mode();
+            assert_eq!(file_mode & 0o077, 0, "staged file must be owner-only");
+            assert_eq!(dir_mode & 0o077, 0, "staging dir must be owner-only");
+        }
+
+        std::fs::write(&staged, b"swapped-after-verify").unwrap();
+        assert!(matches!(
+            reverify_staged_binary(&staged, &digest).await,
+            Err(UpdateError::Signature(_))
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    async fn test_manager(
+        update_dir: &Path,
+        trust_key: Result<TrustKey, TrustKeyError>,
+    ) -> (UpdateManager, Shutdown) {
+        let config = UpdateConfig {
+            enabled: true,
+            update_dir: update_dir.to_path_buf(),
+            ..UpdateConfig::default()
+        };
+        let storage_cfg = crate::config::StorageConfig {
+            log_path: update_dir.join("tracey.log.jsonl"),
+            ..crate::config::StorageConfig::default()
+        };
+        let (shutdown, listener) = Shutdown::new();
+        let storage = Storage::new(storage_cfg, listener.clone())
+            .await
+            .expect("storage starts");
+        let governance = std::sync::Arc::new(tokio::sync::RwLock::new(
+            crate::governance::GovernanceState::from_config(&Config::default()),
+        ));
+        (
+            UpdateManager::new(
+                config,
+                trust_key,
+                shutdown.clone(),
+                storage,
+                listener,
+                governance,
+            ),
+            shutdown,
+        )
+    }
+
+    #[tokio::test]
+    async fn update_manager_refuses_bundle_signed_with_repo_key() {
+        let dir = test_dir("manager-repo-key");
+        std::fs::create_dir_all(&dir).unwrap();
+        let bundle = b"#!/bin/sh\nexit 0\n";
+        let (metadata, signature) = signed_bundle(PLACEHOLDER_SHARED_KEY, bundle);
+        std::fs::write(dir.join("tracey.update"), bundle).unwrap();
+        std::fs::write(dir.join("tracey.update.meta.json"), &metadata).unwrap();
+        std::fs::write(dir.join("tracey.update.sig"), &signature).unwrap();
+
+        let operator = TrustKey::new(&operator_key()).unwrap();
+        let (mut manager, shutdown) = test_manager(&dir, Ok(operator.clone())).await;
+        let err = manager
+            .check_once(&operator)
+            .await
+            .expect_err("repo-key bundle must be refused");
+        assert!(matches!(err, UpdateError::Signature(_)), "{err}");
+        assert!(
+            !dir.join("tracey.next").exists(),
+            "nothing may be staged for execution"
+        );
+        shutdown.trigger();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn update_manager_without_trust_key_refuses_to_run() {
+        let dir = test_dir("manager-no-key");
+        std::fs::create_dir_all(&dir).unwrap();
+        let (manager, shutdown) = test_manager(&dir, Err(TrustKeyError::Published)).await;
+        tokio::time::timeout(Duration::from_secs(2), manager.run())
+            .await
+            .expect("run must return at once instead of polling for bundles");
+        shutdown.trigger();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 
     fn test_dir(name: &str) -> PathBuf {
         std::env::temp_dir().join(format!(
@@ -843,7 +1411,7 @@ mod tests {
             "--out".to_string(),
             dir.display().to_string(),
             "--key".to_string(),
-            "test-shared-key".to_string(),
+            operator_key(),
         ];
 
         run_sign_update(&args).expect("sign-update should succeed");

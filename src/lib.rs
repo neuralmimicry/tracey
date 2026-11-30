@@ -137,7 +137,7 @@ pub async fn run_tracey(args: Vec<String>) -> Result<(), Box<dyn std::error::Err
         std::process::exit(code);
     }
 
-    if config.discovery.enabled && config.discovery.shared_key == "tracey-dev-key-change-me" {
+    if config.discovery.enabled && config.discovery.shared_key == update::PLACEHOLDER_SHARED_KEY {
         tracing::warn!(
             "discovery shared_key is using the default value; rotate it before production"
         );
@@ -585,6 +585,7 @@ pub async fn run_tracey(args: Vec<String>) -> Result<(), Box<dyn std::error::Err
 
     let update_manager = UpdateManager::new(
         config.update.clone(),
+        update::TrustKey::from_config(&config),
         shutdown.clone(),
         storage.clone(),
         shutdown_listener.clone(),

@@ -97,7 +97,8 @@ The repository validates and bounds several untrusted payloads:
 The update path requires:
 
 - metadata that includes version, OS, architecture, hash, and channel
-- a keyed BLAKE3 digest over `metadata || bundle`
+- a keyed BLAKE3 digest over `metadata || bundle`, made with the operator-provisioned update trust key (never the built-in placeholder, a documented example, a test fixture, or a reused discovery key or static token)
+- execution of exactly the verified bytes: they are written to an owner-only staging file and re-hashed immediately before the handoff, so swapping the source file after verification has no effect
 - an exact OS and architecture match
 - a channel match with the local policy channel
 
@@ -180,7 +181,8 @@ The loader transfer server serves metadata, signature, and bundle bytes over HTT
 Security characteristics of the current design:
 
 - confidentiality is not provided by the transfer server itself
-- integrity is checked after download via the keyed digest
+- integrity is checked after download via the keyed digest, using the update trust key only
+- nothing is served or fetched unless `loader.peer_sync_enabled=true`, which is off by default and needs a provisioned trust key
 - only distributable production cores are exposed
 - development-channel nodes do not redistribute their core automatically
 
@@ -218,17 +220,20 @@ Why this matters:
 
 - discovery authenticity depends on it
 - loader gossip may also depend on it when a separate update key is not present
-- the repository warns on the development placeholder, but it does not stop you from using it
+- the repository warns on the development placeholder, but it does not stop you from using it for discovery
 
-### Update key
+### Update trust key
 
-`update.shared_key` protects:
+`update.shared_key` is the update trust key. It is the only key that protects:
 
-- local staged update verification
+- local staged update verification by the update manager
 - remote mTLS-fetched bundle verification
-- loader artefact verification when it uses the update key as the artefact key
+- staged handoff requests in the loader and in `tracey --supervisor`
+- loader peer synchronisation
 
-Treat this key as release-signing material within the current symmetric trust model.
+It has no default. Tracey refuses a value that is unset, shorter than 32 bytes, too repetitive, published anywhere in this repository (the old default `tracey-dev-key-change-me`, documentation examples, test fixtures), or equal to `discovery.shared_key` or `auth.token.static_token`. Without a usable key every one of the paths above is refused, and a loader configured for peer sync will not start.
+
+Treat this key as release-signing material within the current symmetric trust model: generate it with `openssl rand -hex 32`, keep it in an owner-only environment file, and place it only on hosts that must verify updates.
 
 ### Prometheus export signing key
 
@@ -321,7 +326,7 @@ Those are not accidental omissions in the documentation; they reflect the actual
 
 ## Recommended Hardening Checklist
 
-1. Set `discovery.shared_key` and `update.shared_key` to non-default secrets, or disable those subsystems.
+1. Set `discovery.shared_key` to a non-default secret, or disable discovery. Provision a separate random `update.shared_key` only where updates are verified, and keep `loader.peer_sync_enabled` off unless every key holder is trusted to publish cores.
 2. Move `status.listen_addr` to loopback or place the service behind a protected ingress path.
 3. Enable `auth.mode=token` or `auth.mode=oidc`, then verify the expected `service_access.tracey` grants before exposing status or OTLP routes.
 4. Disable the Prometheus exporter if you do not need pertinent-log aggregation or external probe traffic.

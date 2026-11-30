@@ -1355,9 +1355,17 @@ render_env_file() {
   cat <<CFG
 # Optional environment overrides for ${UNIT_NAME}.
 # TRACEY_CONFIG is set in the unit file to ${CONFIG_PATH}
+# This file is owner-only (0600) because keys belong here, not in the JSON config.
 # RUST_LOG=info
-# TRACEY_DISCOVERY_SHARED_KEY=rotate-this-key
-# TRACEY_UPDATE_SHARED_KEY=rotate-this-key
+#
+# Fill keys from a random source, for example: openssl rand -hex 32
+# Use a different value for each key. Placeholder or documented values are refused.
+# TRACEY_DISCOVERY_SHARED_KEY=
+# TRACEY_UPDATE_SHARED_KEY=
+#
+# Loader peer core distribution is off by default. Enabling it requires
+# TRACEY_UPDATE_SHARED_KEY, and every host with that key can publish cores.
+# TRACEY_LOADER_PEER_SYNC_ENABLED=false
 # TRACEY_UPDATE_LOCAL_CHANNEL=development
 CFG
 }
@@ -1530,7 +1538,7 @@ maybe_write_env_file() {
     log "keeping existing environment file: $ENV_FILE"
     return
   fi
-  write_file "$ENV_FILE" 0644 "$content"
+  write_file "$ENV_FILE" 0600 "$content"
 }
 
 write_unit() {

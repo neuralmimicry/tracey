@@ -38,6 +38,7 @@ Behaviour:
 
 - the wrapper process respawns the child if it exits
 - update requests are read from `update.update_dir/tracey.supervisor.request.json`
+- a request is honoured only if it is signed with the update trust key (see `docs/CONFIGURATION_REFERENCE.md`, "Update trust key"); the verified bytes are copied to the owner-only `update.update_dir/supervisor-staging/` and that copy runs. Unsigned requests, and every request when no trust key is set, are refused
 - zero-downtime promotion waits for the new child to write the expected hand-off token before the old child is shut down
 - the child receives `TRACEY_SUPERVISED=1` plus shutdown and hand-off token paths in its environment
 
@@ -54,8 +55,8 @@ Behaviour:
 
 - verifies its own loader integrity manifest
 - supervises a mutable Tracey core under `loader.state_dir`
-- can promote locally staged updates handed to it by the core runtime
-- can synchronise newer production cores from peers
+- can promote locally staged updates handed to it by the core runtime, when they are signed with the update trust key
+- can synchronise newer production cores from peers when `loader.peer_sync_enabled=true` (off by default; requires the update trust key)
 - maintains rollback state during a probation window before redistributing the new core
 - records suspicious provider and artifact incidents into loader-threat state and exposes the current summary via `/loader/status`
 
@@ -116,7 +117,8 @@ Operational notes:
 The main binary also provides an update-signing helper.
 
 ```bash
-cargo run -- sign-update --bundle ./tracey-new --version 0.2.0 --key '<shared-key>'
+export TRACEY_UPDATE_KEY="$(cat /etc/tracey/update.key)"   # 32+ random bytes, e.g. openssl rand -hex 32
+cargo run -- sign-update --bundle ./tracey-new --version 0.2.0
 ```
 
 Supported usage from the code:
@@ -127,7 +129,8 @@ tracey sign-update --bundle <path> --version <v> [--os <os>] [--arch <arch>] [--
 
 Notes:
 
-- `--key` may be omitted if `TRACEY_UPDATE_KEY` is set
+- `--key` may be omitted if `TRACEY_UPDATE_KEY` is set; prefer the variable so the key does not land in shell history or `ps`
+- the command refuses keys that are not usable trust keys: shorter than 32 bytes, published in this repository (the old default, docs examples, test fixtures), or too repetitive
 - output defaults to `updates/tracey.update`, `updates/tracey.update.meta.json`, and `updates/tracey.update.sig`
 - the generated "signature" is a keyed BLAKE3 MAC, not an asymmetric detached signature
 
@@ -361,11 +364,7 @@ A suitable `tracey.json` would need at least:
 {
   "agent_id": "tracey-node-01",
   "update": {
-    "local_channel": "production",
-    "shared_key": "replace-this-key"
-  },
-  "discovery": {
-    "shared_key": "replace-this-key"
+    "local_channel": "production"
   },
   "loader": {
     "enabled": true,
@@ -374,10 +373,19 @@ A suitable `tracey.json` would need at least:
 }
 ```
 
+Keep keys out of the JSON file and pass them through the environment, with different random values:
+
+```bash
+export TRACEY_DISCOVERY_SHARED_KEY="$(openssl rand -hex 32)"
+export TRACEY_UPDATE_SHARED_KEY="$(openssl rand -hex 32)"   # only where updates are verified
+```
+
+Placeholder values such as `replace-this-key` are refused as update trust keys.
+
 Bootstrap behaviour from the current code:
 
 - if the core binary exists and the metadata/signature files already exist, the loader verifies them and proceeds
-- if the core binary exists but metadata and signature are missing, the loader generates them locally using the configured artefact key
+- if the core binary exists but metadata and signature are missing, the loader seals them locally with `update.shared_key` (falling back to `discovery.shared_key`); this seal is a local tamper check, not a trust grant
 - the version used for that generated metadata comes from `tracey-core --version` when possible, otherwise from `loader.bootstrap_version`, otherwise from the package version
 - in practice `tracey-core --version` is the preferred path and returns the git-aware runtime build version for source builds
 - if there is no core binary at all, the loader exits with an error
@@ -387,8 +395,8 @@ Bootstrap behaviour from the current code:
 ### Main runtime without supervisor
 
 1. Place `tracey.update`, `tracey.update.meta.json`, and `tracey.update.sig` in `update.update_dir`.
-2. Ensure `update.enabled=true` and `update.shared_key` is set.
-3. The runtime verifies the artefacts.
+2. Ensure `update.enabled=true` and `update.shared_key` holds the update trust key the bundle was signed with.
+3. The runtime verifies the artefacts against the trust key and stages the verified bytes, not a fresh read of the bundle file.
 4. If OS, architecture, and channel match, it stages `tracey.next`, launches the new binary, waits for hand-off readiness, records `update_record`, and then shuts the old process down.
 
 ### Main runtime with `--supervisor`
@@ -403,17 +411,19 @@ Bootstrap behaviour from the current code:
 1. Run `tracey-loader` as the service entry point.
 2. The managed core may still verify staged update artefacts itself.
 3. When supervised inside the loader, the core writes a supervisor request into `update.update_dir`.
-4. The loader verifies that request, snapshots the previous core, performs hand-off to the staged binary, promotes the new core into `loader/current/`, and starts rollback probation.
+4. The loader verifies that request against the update trust key, copies the verified bytes into `loader/staging/`, re-hashes that copy, snapshots the previous core, performs hand-off to the staged binary, promotes the new core into `loader/current/`, and starts rollback probation.
 5. If the promoted core exits during probation, the loader restores the previous verified core automatically.
 
 ## Peer Synchronisation Workflow
 
-When running `tracey-loader` on a production channel:
+Peer synchronisation is off by default. Enable it with `loader.peer_sync_enabled=true` (or `TRACEY_LOADER_PEER_SYNC_ENABLED=true`) on every participating loader, together with the same update trust key. A loader with peer sync enabled and no usable trust key refuses to start.
+
+When running `tracey-loader` on a production channel with peer sync enabled:
 
 1. the loader announces the current core version, digest, channel, and transfer address over UDP gossip
 2. peers collect those announcements and choose the highest newer production version within TTL
 3. the selected peer’s metadata, signature, and bundle are fetched over HTTP
-4. the fetched artefacts are verified locally with the configured artefact key
+4. the fetched artefacts are verified in memory with the update trust key; only verified bytes are written to `loader/staging/`, and that file is re-hashed immediately before it runs
 5. the new core is handed over and promoted locally
 6. redistribution is withheld until the rollback window expires
 
@@ -421,6 +431,7 @@ Important caveats:
 
 - loader sync only considers production-channel cores for redistribution
 - plain HTTP is used for transfer unless you add TLS externally
+- the keyed BLAKE3 signature is symmetric, so every peer that holds the trust key can also publish a core that the others accept
 - the peer announcement and the fetched artefacts must agree on version and digest, or the sync attempt is rejected
 
 ## Remote Update Fetch Workflow
@@ -510,10 +521,11 @@ It does **not** write discovery or update shared keys automatically.
 
 ### Generated environment file
 
-The installer creates an optional environment file scaffold containing commented examples such as:
+The installer creates an owner-only (`0600`) environment file scaffold, because it is where keys belong. It contains commented entries such as:
 
-- `TRACEY_DISCOVERY_SHARED_KEY=rotate-this-key`
-- `TRACEY_UPDATE_SHARED_KEY=rotate-this-key`
+- `RUST_LOG=info`
+- `TRACEY_DISCOVERY_SHARED_KEY=` and `TRACEY_UPDATE_SHARED_KEY=`, with a note to fill them from `openssl rand -hex 32` and to use different values
+- `TRACEY_LOADER_PEER_SYNC_ENABLED=false`
 - `TRACEY_UPDATE_LOCAL_CHANNEL=development`
 
 ### Generated unit
@@ -599,7 +611,8 @@ Likely causes:
 
 - channel mismatch between staged metadata and `update.local_channel`
 - OS or architecture mismatch
-- invalid keyed digest
+- invalid keyed digest, including a bundle signed with the old built-in default or any other key published in the repository
+- `update.shared_key` is not a usable trust key, so the update manager, supervisor or loader refuses all staged updates (look for "no update trust key" in the log)
 - governance posture has disabled updates
 
 ### TraceyBan elevates or fails unexpectedly
