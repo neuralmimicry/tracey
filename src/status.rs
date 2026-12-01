@@ -137,13 +137,17 @@ pub async fn spawn_status(
     mut shutdown: crate::shutdown::ShutdownListener,
 ) {
     let app = status_router(service);
-    let listener = match tokio::net::TcpListener::bind(listen_addr).await {
-        Ok(listener) => listener,
-        Err(err) => {
-            tracing::warn!(addr = %listen_addr, error = %err, "status server bind failed");
-            return;
-        }
-    };
+    // Retry while a previous core still holds the port during a handoff.
+    let listener =
+        match crate::bind::bind_tcp(listen_addr, crate::bind::BindRetry::HANDOFF, &mut shutdown)
+            .await
+        {
+            Ok(listener) => listener,
+            Err(err) => {
+                tracing::warn!(addr = %listen_addr, error = %err, "status server bind failed");
+                return;
+            }
+        };
     if let Err(err) = axum::serve(
         listener,
         app.into_make_service_with_connect_info::<SocketAddr>(),

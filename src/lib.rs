@@ -5,6 +5,7 @@ pub mod ai_lab;
 pub mod assets;
 pub mod auth;
 pub mod autoscaler;
+pub mod bind;
 pub mod bus;
 pub mod capabilities;
 mod cli;
@@ -63,6 +64,11 @@ pub fn init_tracing() {
         .with_env_filter(tracing_subscriber::EnvFilter::from_default_env())
         .try_init();
 }
+
+/// How long `run_tracey` waits after triggering shutdown before it returns,
+/// so tasks can flush and release their sockets. Well inside systemd's
+/// default `TimeoutStopSec` of 90 s.
+pub const SHUTDOWN_GRACE: Duration = Duration::from_secs(2);
 
 pub fn package_version() -> &'static str {
     version::build_version()
@@ -134,6 +140,9 @@ pub async fn run_tracey(args: Vec<String>) -> Result<(), Box<dyn std::error::Err
     }
 
     let (shutdown, shutdown_listener) = Shutdown::new();
+    // Install the SIGTERM handler before anything long-running starts, so a
+    // systemd stop during startup is also an orderly stop.
+    let mut termination = shutdown::TerminationSignals::install();
     shutdown::spawn_shutdown_watcher(shutdown.clone());
 
     let bus = EventBus::new(config.bus_capacity);
@@ -584,14 +593,17 @@ pub async fn run_tracey(args: Vec<String>) -> Result<(), Box<dyn std::error::Err
 
     update::signal_handoff_ready().await;
 
-    tokio::select! {
-        _ = tokio::signal::ctrl_c() => {
-            tracing::info!("ctrl-c received, shutting down");
-        }
-    }
+    // Stop on Ctrl-C, SIGTERM, or the cooperative trigger (a supervisor or
+    // loader handoff request, or an applied update). Before TRACEY-NMSTT-G08
+    // only Ctrl-C was handled, so a handoff always ended in a kill.
+    let reason =
+        shutdown::wait_for_termination(&mut termination, &mut shutdown_listener.clone()).await;
+    tracing::info!(?reason, "tracey shutting down");
 
     shutdown.trigger();
-    tokio::time::sleep(Duration::from_millis(300)).await;
+    // Give tasks time to observe the trigger: storage flushes its writer,
+    // TraceyBan and servers stop accepting work.
+    tokio::time::sleep(SHUTDOWN_GRACE).await;
 
     Ok(())
 }

@@ -257,6 +257,9 @@ pub async fn run_loader(args: Vec<String>) -> Result<(), Box<dyn Error>> {
     let shared_state = Arc::new(shared_state);
 
     let (shutdown, shutdown_listener) = Shutdown::new();
+    // Installed before the core child starts, so a SIGTERM never leaves an
+    // orphaned core behind.
+    let mut termination = crate::shutdown::TerminationSignals::install();
     let transfer_listen_addr = config.loader.transfer_listen_addr.parse::<SocketAddr>()?;
     tokio::spawn(spawn_transfer_server(
         shared_state.clone(),
@@ -281,7 +284,8 @@ pub async fn run_loader(args: Vec<String>) -> Result<(), Box<dyn Error>> {
         config.loader.integrity_check_interval_ms,
     ));
     let mut stability_tick = tokio::time::interval(Duration::from_millis(1000));
-    let mut buf = vec![0u8; 4096];
+    // Sized for the largest UDP payload so gossip is never truncated (G07).
+    let mut buf = vec![0u8; crate::discovery::MAX_UDP_PAYLOAD];
     let mut backoff = Duration::from_millis(500);
     let mut last_sync_attempt: Option<(String, u64)> = None;
 
@@ -304,8 +308,10 @@ pub async fn run_loader(args: Vec<String>) -> Result<(), Box<dyn Error>> {
 
     loop {
         tokio::select! {
-            _ = tokio::signal::ctrl_c() => {
-                tracing::info!("loader ctrl-c received; shutting down");
+            reason = termination.recv() => {
+                // SIGTERM is what systemd sends on stop; stop the core
+                // cooperatively instead of dying and orphaning it.
+                tracing::info!(?reason, "loader shutting down");
                 shutdown.trigger();
                 shutdown_child(&mut child).await;
                 break;
