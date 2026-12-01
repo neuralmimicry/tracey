@@ -181,7 +181,7 @@ async fn status_handler(
     let remote = remote.map(|value| value.0);
     if let Err(code) = service
         .auth
-        .authorize_http(&headers, AccessRequirement::tracey_observe())
+        .authorize_http(&headers, AccessRequirement::tracey_observe(), remote)
         .await
     {
         observe_status_request(
@@ -250,7 +250,7 @@ async fn tracey_ban_handler(
     let remote = remote.map(|value| value.0);
     if let Err(code) = service
         .auth
-        .authorize_http(&headers, AccessRequirement::tracey_observe())
+        .authorize_http(&headers, AccessRequirement::tracey_observe(), remote)
         .await
     {
         observe_status_request(
@@ -302,12 +302,12 @@ async fn tracey_ban_control_handler(
     remote: Option<ConnectInfo<SocketAddr>>,
     uri: Uri,
     headers: HeaderMap,
-    Json(request): Json<crate::tracey_ban::TraceyBanControlRequest>,
+    body: Bytes,
 ) -> Result<Json<serde_json::Value>, StatusCode> {
     let remote = remote.map(|value| value.0);
     if let Err(code) = service
         .auth
-        .authorize_http(&headers, AccessRequirement::tracey_control())
+        .authorize_http(&headers, AccessRequirement::tracey_control(), remote)
         .await
     {
         observe_status_request(
@@ -339,6 +339,24 @@ async fn tracey_ban_control_handler(
         .await;
         return Err(StatusCode::NOT_FOUND);
     };
+    let request = match parse_control_body(&body) {
+        Ok(request) => request,
+        Err(code) => {
+            observe_status_request(
+                &service,
+                remote,
+                "POST",
+                uri.path(),
+                &headers,
+                code,
+                true,
+                true,
+                Some(true),
+            )
+            .await;
+            return Err(code);
+        }
+    };
     observe_status_request(
         &service,
         remote,
@@ -360,6 +378,12 @@ async fn tracey_ban_control_handler(
     })))
 }
 
+/// Parses a control request body. Control handlers call this only after the
+/// caller is authorised, so unauthenticated callers never reach the parser.
+fn parse_control_body<T: DeserializeOwned>(body: &[u8]) -> Result<T, StatusCode> {
+    serde_json::from_slice(body).map_err(|_| StatusCode::UNPROCESSABLE_ENTITY)
+}
+
 async fn tracey_guard_handler(
     State(service): State<StatusService>,
     remote: Option<ConnectInfo<SocketAddr>>,
@@ -369,7 +393,7 @@ async fn tracey_guard_handler(
     let remote = remote.map(|value| value.0);
     if let Err(code) = service
         .auth
-        .authorize_http(&headers, AccessRequirement::tracey_observe())
+        .authorize_http(&headers, AccessRequirement::tracey_observe(), remote)
         .await
     {
         observe_status_request(
@@ -421,12 +445,12 @@ async fn tracey_guard_control_handler(
     remote: Option<ConnectInfo<SocketAddr>>,
     uri: Uri,
     headers: HeaderMap,
-    Json(request): Json<crate::tracey_guard::TraceyGuardControlRequest>,
+    body: Bytes,
 ) -> Result<Json<serde_json::Value>, StatusCode> {
     let remote = remote.map(|value| value.0);
     if let Err(code) = service
         .auth
-        .authorize_http(&headers, AccessRequirement::tracey_control())
+        .authorize_http(&headers, AccessRequirement::tracey_control(), remote)
         .await
     {
         observe_status_request(
@@ -458,6 +482,24 @@ async fn tracey_guard_control_handler(
         .await;
         return Err(StatusCode::NOT_FOUND);
     };
+    let request = match parse_control_body(&body) {
+        Ok(request) => request,
+        Err(code) => {
+            observe_status_request(
+                &service,
+                remote,
+                "POST",
+                uri.path(),
+                &headers,
+                code,
+                true,
+                true,
+                Some(true),
+            )
+            .await;
+            return Err(code);
+        }
+    };
     observe_status_request(
         &service,
         remote,
@@ -488,7 +530,7 @@ async fn probe_watch_handler(
     let remote = remote.map(|value| value.0);
     if let Err(code) = service
         .auth
-        .authorize_http(&headers, AccessRequirement::tracey_observe())
+        .authorize_http(&headers, AccessRequirement::tracey_observe(), remote)
         .await
     {
         observe_status_request(
@@ -1601,6 +1643,7 @@ mod tests {
                 .method("POST")
                 .uri("/control/tracey_guard")
                 .header("content-type", "application/json")
+                .extension(ConnectInfo(loopback_peer()))
                 .body(Body::from(
                     serde_json::json!({
                         "enabled": false,
@@ -1725,6 +1768,214 @@ mod tests {
         assert_eq!(control_status, StatusCode::FORBIDDEN);
 
         harness.cleanup().await;
+    }
+
+    fn loopback_peer() -> SocketAddr {
+        "127.0.0.1:50000".parse().expect("loopback addr")
+    }
+
+    fn remote_peer() -> SocketAddr {
+        "192.0.2.10:50000".parse().expect("remote addr")
+    }
+
+    fn random_token() -> String {
+        crate::update::tests::operator_key()
+    }
+
+    /// Sends one request and returns its status. `peer` becomes the
+    /// connection's `ConnectInfo`, as `into_make_service_with_connect_info`
+    /// would set it.
+    async fn route_status(
+        app: &Router,
+        method: &str,
+        uri: &str,
+        token: Option<&str>,
+        peer: Option<SocketAddr>,
+    ) -> StatusCode {
+        let mut builder = Request::builder().method(method).uri(uri);
+        if let Some(token) = token {
+            builder = builder.header("authorization", format!("Bearer {token}"));
+        }
+        if let Some(peer) = peer {
+            builder = builder.extension(ConnectInfo(peer));
+        }
+        let body = if method == "POST" {
+            builder = builder.header("content-type", "application/json");
+            Body::from("{}")
+        } else {
+            Body::empty()
+        };
+        app.clone()
+            .oneshot(builder.body(body).expect("request"))
+            .await
+            .expect("router should respond")
+            .status()
+    }
+
+    async fn auth_harness(
+        mode: &str,
+        protect_status: bool,
+        static_token: Option<String>,
+    ) -> TraceyGuardRouteHarness {
+        let mut cfg = Config::default();
+        cfg.agent_id = format!("status-auth-{mode}-{protect_status}");
+        cfg.tracey_guard.synthetic_devices = 1;
+        cfg.tracey_guard.max_devices = 1;
+        cfg.auth.mode = mode.to_string();
+        cfg.auth.protect_status = protect_status;
+        cfg.auth.token.static_token = static_token;
+        tracey_guard_harness_with_config(cfg, None).await
+    }
+
+    const CONTROL_ROUTES: [&str; 2] = ["/control/tracey_ban", "/control/tracey_guard"];
+
+    #[tokio::test]
+    async fn control_routes_require_auth_even_when_status_is_unprotected() {
+        // swarmhpc production: token auth with protect_status=false.
+        let token = random_token();
+        let harness = auth_harness("token", false, Some(token.clone())).await;
+        wait_for_runtime_snapshot(&harness.runtime).await;
+
+        // Read-only status stays open, as protect_status=false intends.
+        assert_eq!(
+            route_status(
+                &harness.app,
+                "GET",
+                "/tracey_guard",
+                None,
+                Some(remote_peer())
+            )
+            .await,
+            StatusCode::OK
+        );
+        assert_eq!(
+            route_status(&harness.app, "GET", "/status", None, Some(remote_peer())).await,
+            StatusCode::OK
+        );
+
+        for route in CONTROL_ROUTES {
+            for peer in [Some(remote_peer()), Some(loopback_peer()), None] {
+                assert_eq!(
+                    route_status(&harness.app, "POST", route, None, peer).await,
+                    StatusCode::UNAUTHORIZED,
+                    "{route} without a token from {peer:?}"
+                );
+                assert_eq!(
+                    route_status(&harness.app, "POST", route, Some("wrong-token"), peer).await,
+                    StatusCode::UNAUTHORIZED,
+                    "{route} with a wrong token from {peer:?}"
+                );
+            }
+        }
+        // A valid control token still works; TraceyBan is not running in
+        // this harness, so its route answers 404 only after auth passes.
+        assert_eq!(
+            route_status(
+                &harness.app,
+                "POST",
+                "/control/tracey_guard",
+                Some(&token),
+                Some(remote_peer())
+            )
+            .await,
+            StatusCode::OK
+        );
+        assert_eq!(
+            route_status(
+                &harness.app,
+                "POST",
+                "/control/tracey_ban",
+                Some(&token),
+                Some(remote_peer())
+            )
+            .await,
+            StatusCode::NOT_FOUND
+        );
+
+        harness.cleanup().await;
+    }
+
+    #[tokio::test]
+    async fn protect_status_true_still_protects_reads_and_control() {
+        let token = random_token();
+        let harness = auth_harness("token", true, Some(token.clone())).await;
+        wait_for_runtime_snapshot(&harness.runtime).await;
+
+        assert_eq!(
+            route_status(
+                &harness.app,
+                "GET",
+                "/tracey_guard",
+                None,
+                Some(remote_peer())
+            )
+            .await,
+            StatusCode::UNAUTHORIZED
+        );
+        assert_eq!(
+            route_status(
+                &harness.app,
+                "GET",
+                "/tracey_guard",
+                Some(&token),
+                Some(remote_peer())
+            )
+            .await,
+            StatusCode::OK
+        );
+        for route in CONTROL_ROUTES {
+            assert_eq!(
+                route_status(&harness.app, "POST", route, None, Some(remote_peer())).await,
+                StatusCode::UNAUTHORIZED
+            );
+        }
+
+        harness.cleanup().await;
+    }
+
+    #[tokio::test]
+    async fn auth_off_serves_control_to_loopback_only() {
+        for protect_status in [true, false] {
+            let harness = auth_harness("off", protect_status, None).await;
+            wait_for_runtime_snapshot(&harness.runtime).await;
+
+            assert_eq!(
+                route_status(
+                    &harness.app,
+                    "GET",
+                    "/tracey_guard",
+                    None,
+                    Some(remote_peer())
+                )
+                .await,
+                StatusCode::OK
+            );
+            for route in CONTROL_ROUTES {
+                assert_eq!(
+                    route_status(&harness.app, "POST", route, None, Some(remote_peer())).await,
+                    StatusCode::FORBIDDEN,
+                    "{route} from a remote peer with auth off"
+                );
+                assert_eq!(
+                    route_status(&harness.app, "POST", route, None, None).await,
+                    StatusCode::FORBIDDEN,
+                    "{route} from an unknown peer with auth off"
+                );
+            }
+            assert_eq!(
+                route_status(
+                    &harness.app,
+                    "POST",
+                    "/control/tracey_guard",
+                    None,
+                    Some(loopback_peer())
+                )
+                .await,
+                StatusCode::OK
+            );
+
+            harness.cleanup().await;
+        }
     }
 
     #[tokio::test]

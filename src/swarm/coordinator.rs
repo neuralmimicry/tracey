@@ -349,7 +349,15 @@ impl Coordinator {
         if !self.governance_cfg.enabled {
             return;
         }
-        let cfg = Config::load();
+        // A config edit that no longer parses must not stop a running node;
+        // keep the current governance state until the file is fixed.
+        let cfg = match Config::try_load() {
+            Ok(cfg) => cfg,
+            Err(err) => {
+                tracing::warn!(error = %err, "config reload failed; keeping current governance threshold");
+                return;
+            }
+        };
         let mut state = self.governance_state.write().await;
         state.set_base_threshold(self.base_decision_threshold, &cfg);
     }
@@ -398,7 +406,13 @@ impl Coordinator {
             return;
         }
 
-        let cfg = Config::load();
+        let cfg = match Config::try_load() {
+            Ok(cfg) => cfg,
+            Err(err) => {
+                tracing::warn!(error = %err, "config reload failed; posture change deferred");
+                return;
+            }
+        };
         {
             let mut state = self.governance_state.write().await;
             if state.posture != winner {

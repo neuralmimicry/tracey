@@ -17,7 +17,8 @@ cargo run -- --version
 
 Behaviour:
 
-- loads `Config::load()`
+- loads `Config::try_load()`, and exits non-zero if `TRACEY_CONFIG` names a file that cannot be read or parsed (see "Config errors stop startup" below)
+- logs its effective configuration at `info` with every key and token redacted
 - starts the swarm core, storage, governance, coordination, and agents
 - starts default synthetic sensors unconditionally
 - starts embedded collectors on supported systems
@@ -37,6 +38,7 @@ Behaviour:
 
 - the wrapper process respawns the child if it exits
 - update requests are read from `update.update_dir/tracey.supervisor.request.json`
+- a request is honoured only if it is signed with the update trust key (see `docs/CONFIGURATION_REFERENCE.md`, "Update trust key"); the verified bytes are copied to the owner-only `update.update_dir/supervisor-staging/` and that copy runs. Unsigned requests, and every request when no trust key is set, are refused
 - zero-downtime promotion waits for the new child to write the expected hand-off token before the old child is shut down
 - the child receives `TRACEY_SUPERVISED=1` plus shutdown and hand-off token paths in its environment
 
@@ -53,8 +55,8 @@ Behaviour:
 
 - verifies its own loader integrity manifest
 - supervises a mutable Tracey core under `loader.state_dir`
-- can promote locally staged updates handed to it by the core runtime
-- can synchronise newer production cores from peers
+- can promote locally staged updates handed to it by the core runtime, when they are signed with the update trust key
+- can synchronise newer production cores from peers when `loader.peer_sync_enabled=true` (off by default; requires the update trust key)
 - maintains rollback state during a probation window before redistributing the new core
 - records suspicious provider and artifact incidents into loader-threat state and exposes the current summary via `/loader/status`
 
@@ -104,6 +106,7 @@ Operational notes:
 - `tracey tracey-ban filters|actions` print the built-in filter and action catalogues without contacting the API
 - `tracey tracey-guard status` reads `/tracey_guard`
 - `tracey tracey-guard enable|disable|deep-dive|tmr|set-overhead|set-parallelism|force-scan` write `/control/tracey_guard`
+- write commands need a `tracey:control` token when auth is on: pass `--token`, set `TRACEY_STATUS_TOKEN`, or rely on the service's `auth.token.static_token`, which the CLI sends only to this node's own configured status address
 - `--addr`, `TRACEY_STATUS_ADDR`, `status.public_addr`, and `status.listen_addr` are resolved in that order
 - `--token`, `TRACEY_STATUS_TOKEN`, and `TRACEY_AUTH_BEARER` all provide the bearer token
 - local no-scheme targets default to `http://`; non-local no-scheme targets default to `https://`
@@ -115,7 +118,8 @@ Operational notes:
 The main binary also provides an update-signing helper.
 
 ```bash
-cargo run -- sign-update --bundle ./tracey-new --version 0.2.0 --key '<shared-key>'
+export TRACEY_UPDATE_KEY="$(cat /etc/tracey/update.key)"   # 32+ random bytes, e.g. openssl rand -hex 32
+cargo run -- sign-update --bundle ./tracey-new --version 0.2.0
 ```
 
 Supported usage from the code:
@@ -126,7 +130,8 @@ tracey sign-update --bundle <path> --version <v> [--os <os>] [--arch <arch>] [--
 
 Notes:
 
-- `--key` may be omitted if `TRACEY_UPDATE_KEY` is set
+- `--key` may be omitted if `TRACEY_UPDATE_KEY` is set; prefer the variable so the key does not land in shell history or `ps`
+- the command refuses keys that are not usable trust keys: shorter than 32 bytes, published in this repository (the old default, docs examples, test fixtures), or too repetitive
 - output defaults to `updates/tracey.update`, `updates/tracey.update.meta.json`, and `updates/tracey.update.sig`
 - the generated "signature" is a keyed BLAKE3 MAC, not an asymmetric detached signature
 
@@ -135,7 +140,7 @@ Notes:
 The main runtime in `src/lib.rs` starts in a fixed order.
 
 1. Parse the CLI for `sign-update`, `--version`, and `--supervisor`.
-2. Load config from defaults, optional JSON, environment overrides, and sanitisation.
+2. Load config from defaults, optional JSON, environment overrides, and sanitisation. A config file that is set but unreadable or invalid, or an unknown `auth.mode`, stops startup here.
 3. Optionally re-exec via `sudo` if TraceyBan requires elevated access.
 4. Build shutdown, storage, inventory, governance state, coordination, auth, Slurm, and loader-threat handles plus the swarm channels.
 5. Start coordination election, the coordinator, Prometheus export, Continuum telemetry, Continuum assessment, Continuum autoscaler, swarm agents, and the status server.
@@ -179,7 +184,7 @@ Important operational notes:
 - followers may proxy `/status` to the elected proxy node
 - `/tracey_ban` returns TraceyBan jail state, active bans, and remote ban intelligence
 - `/tracey_guard/deepdive` currently returns the same snapshot shape as `/tracey_guard`
-- `/control/tracey_ban` and `/control/tracey_guard` are the endpoints used by the operator CLI
+- `/control/tracey_ban` and `/control/tracey_guard` are the endpoints used by the operator CLI. They always need a `tracey:control` bearer token when `auth.mode` is `token` or `oidc`, whatever `auth.protect_status` says, and with `auth.mode=off` they serve loopback callers only (`403` otherwise)
 - `/metrics` does not pass through OIDC route protection
 - `/prometheus/ingest` is authenticated by a shared-key request MAC rather than OIDC
 - the status snapshot includes posture and coordination plus optional Slurm, Continuum autoscaler/assessment/telemetry, the derived `continuum_loop`, loader-threat, and inferred location snapshots
@@ -360,11 +365,7 @@ A suitable `tracey.json` would need at least:
 {
   "agent_id": "tracey-node-01",
   "update": {
-    "local_channel": "production",
-    "shared_key": "replace-this-key"
-  },
-  "discovery": {
-    "shared_key": "replace-this-key"
+    "local_channel": "production"
   },
   "loader": {
     "enabled": true,
@@ -373,10 +374,19 @@ A suitable `tracey.json` would need at least:
 }
 ```
 
+Keep keys out of the JSON file and pass them through the environment, with different random values:
+
+```bash
+export TRACEY_DISCOVERY_SHARED_KEY="$(openssl rand -hex 32)"
+export TRACEY_UPDATE_SHARED_KEY="$(openssl rand -hex 32)"   # only where updates are verified
+```
+
+Placeholder values such as `replace-this-key` are refused as update trust keys.
+
 Bootstrap behaviour from the current code:
 
 - if the core binary exists and the metadata/signature files already exist, the loader verifies them and proceeds
-- if the core binary exists but metadata and signature are missing, the loader generates them locally using the configured artefact key
+- if the core binary exists but metadata and signature are missing, the loader seals them locally with `update.shared_key` (falling back to `discovery.shared_key`); this seal is a local tamper check, not a trust grant
 - the version used for that generated metadata comes from `tracey-core --version` when possible, otherwise from `loader.bootstrap_version`, otherwise from the package version
 - in practice `tracey-core --version` is the preferred path and returns the git-aware runtime build version for source builds
 - if there is no core binary at all, the loader exits with an error
@@ -386,8 +396,8 @@ Bootstrap behaviour from the current code:
 ### Main runtime without supervisor
 
 1. Place `tracey.update`, `tracey.update.meta.json`, and `tracey.update.sig` in `update.update_dir`.
-2. Ensure `update.enabled=true` and `update.shared_key` is set.
-3. The runtime verifies the artefacts.
+2. Ensure `update.enabled=true` and `update.shared_key` holds the update trust key the bundle was signed with.
+3. The runtime verifies the artefacts against the trust key and stages the verified bytes, not a fresh read of the bundle file.
 4. If OS, architecture, and channel match, it stages `tracey.next`, launches the new binary, waits for hand-off readiness, records `update_record`, and then shuts the old process down.
 
 ### Main runtime with `--supervisor`
@@ -402,17 +412,19 @@ Bootstrap behaviour from the current code:
 1. Run `tracey-loader` as the service entry point.
 2. The managed core may still verify staged update artefacts itself.
 3. When supervised inside the loader, the core writes a supervisor request into `update.update_dir`.
-4. The loader verifies that request, snapshots the previous core, performs hand-off to the staged binary, promotes the new core into `loader/current/`, and starts rollback probation.
+4. The loader verifies that request against the update trust key, copies the verified bytes into `loader/staging/`, re-hashes that copy, snapshots the previous core, performs hand-off to the staged binary, promotes the new core into `loader/current/`, and starts rollback probation.
 5. If the promoted core exits during probation, the loader restores the previous verified core automatically.
 
 ## Peer Synchronisation Workflow
 
-When running `tracey-loader` on a production channel:
+Peer synchronisation is off by default. Enable it with `loader.peer_sync_enabled=true` (or `TRACEY_LOADER_PEER_SYNC_ENABLED=true`) on every participating loader, together with the same update trust key. A loader with peer sync enabled and no usable trust key refuses to start.
+
+When running `tracey-loader` on a production channel with peer sync enabled:
 
 1. the loader announces the current core version, digest, channel, and transfer address over UDP gossip
 2. peers collect those announcements and choose the highest newer production version within TTL
 3. the selected peer’s metadata, signature, and bundle are fetched over HTTP
-4. the fetched artefacts are verified locally with the configured artefact key
+4. the fetched artefacts are verified in memory with the update trust key; only verified bytes are written to `loader/staging/`, and that file is re-hashed immediately before it runs
 5. the new core is handed over and promoted locally
 6. redistribution is withheld until the rollback window expires
 
@@ -420,6 +432,7 @@ Important caveats:
 
 - loader sync only considers production-channel cores for redistribution
 - plain HTTP is used for transfer unless you add TLS externally
+- the keyed BLAKE3 signature is symmetric, so every peer that holds the trust key can also publish a core that the others accept
 - the peer announcement and the fetched artefacts must agree on version and digest, or the sync attempt is rejected
 
 ## Remote Update Fetch Workflow
@@ -509,10 +522,11 @@ It does **not** write discovery or update shared keys automatically.
 
 ### Generated environment file
 
-The installer creates an optional environment file scaffold containing commented examples such as:
+The installer creates an owner-only (`0600`) environment file scaffold, because it is where keys belong. It contains commented entries such as:
 
-- `TRACEY_DISCOVERY_SHARED_KEY=rotate-this-key`
-- `TRACEY_UPDATE_SHARED_KEY=rotate-this-key`
+- `RUST_LOG=info`
+- `TRACEY_DISCOVERY_SHARED_KEY=` and `TRACEY_UPDATE_SHARED_KEY=`, with a note to fill them from `openssl rand -hex 32` and to use different values
+- `TRACEY_LOADER_PEER_SYNC_ENABLED=false`
 - `TRACEY_UPDATE_LOCAL_CHANNEL=development`
 
 ### Generated unit
@@ -549,9 +563,9 @@ The installer derives the effective `status.listen_addr` before writing or reusi
 
 A minimal production hardening pass should normally include all of the following.
 
-1. Rotate `discovery.shared_key` and `update.shared_key`, or disable those subsystems entirely.
+1. Rotate `discovery.shared_key`, and provision a separate random `update.shared_key` only on hosts that verify updates. Keep `loader.peer_sync_enabled` off unless every key holder is trusted to publish cores.
 2. Move `status.listen_addr` to loopback or place the service behind a trusted reverse proxy or service mesh.
-3. Enable OIDC if any status or OTLP surface is reachable by untrusted clients.
+3. Enable `token` or OIDC auth if any status or OTLP surface is reachable by untrusted clients. Control routes then always need a `tracey:control` token; `protect_status=false` only opens the read-only routes. With auth off, control routes answer loopback callers only.
 4. Decide whether synthetic sensors and TraceyGuard synthetic fallback are acceptable in the target environment.
 5. Disable Prometheus pertinent-log export if probing `https://prometheus.neuralmimicry.ai/-/ready` is not desired, or `http://prometheus.neuralmimicry.ai/-/ready` when using the installer-generated config.
 6. Review all TraceyBan action hooks as privileged code before enabling them.
@@ -576,11 +590,18 @@ Likely causes:
 - local broadcast is filtered on the network
 - peers are on a different segment
 
+### Config errors stop startup
+
+If `TRACEY_CONFIG` is set, the file must exist and parse. Otherwise `tracey`, `tracey-loader` and the CLI exit non-zero and print `cannot read Tracey config <path>` or `invalid Tracey config <path>: <error> at line L column C`. Quoted values in the parser message are masked. An unknown `auth.mode` is reported the same way. Fix the file and restart; earlier releases silently ran on the defaults (auth off, public keys) in this case.
+
+Without `RUST_LOG`, Tracey logs at `warn`, so refusals and security warnings reach journald. Set `RUST_LOG=info` for the startup configuration summary.
+
 ### Loader refuses to start
 
 Likely causes:
 
 - `loader.enabled` is false
+- `loader.peer_sync_enabled=true` without a usable update trust key (the error names the reason: unset, published, too short, or reused from `discovery.shared_key` or `auth.token.static_token`)
 - neither `update.shared_key` nor `discovery.shared_key` is configured
 - `loader/current/tracey-core` is missing
 - the existing core metadata or signature does not verify against the current artefact key
@@ -591,7 +612,8 @@ Likely causes:
 
 - channel mismatch between staged metadata and `update.local_channel`
 - OS or architecture mismatch
-- invalid keyed digest
+- invalid keyed digest, including a bundle signed with the old built-in default or any other key published in the repository
+- `update.shared_key` is not a usable trust key, so the update manager, supervisor or loader refuses all staged updates (look for "no update trust key" in the log)
 - governance posture has disabled updates
 
 ### TraceyBan elevates or fails unexpectedly

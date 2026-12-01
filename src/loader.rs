@@ -5,7 +5,7 @@ use crate::peer_compat::{self, SchemaField};
 use crate::probe_watch::{ProbeObservation, ProbeWatchHandle, ProbeWatchSurfaceSnapshot};
 use crate::shutdown::{Shutdown, ShutdownListener};
 use crate::supervisor::{self, ManagedChild, SupervisorRequest};
-use crate::update::{self, UpdateChannel, UpdateMetadata};
+use crate::update::{self, TrustKey, UpdateChannel, UpdateMetadata};
 use axum::extract::{ConnectInfo, State};
 use axum::http::{HeaderMap, Method, StatusCode, Uri, header};
 use axum::routing::get;
@@ -103,6 +103,9 @@ struct PendingRollback {
 struct LoaderSharedState {
     agent_id: String,
     policy_channel: UpdateChannel,
+    /// Mirrors `loader.peer_sync_enabled`; when false this node neither
+    /// advertises nor serves its core to peers.
+    peer_sync_enabled: bool,
     transfer_advertise_addr: String,
     current: Arc<RwLock<Option<ActiveCore>>>,
     rollback: Arc<RwLock<Option<PendingRollback>>>,
@@ -112,7 +115,7 @@ struct LoaderSharedState {
 
 impl LoaderSharedState {
     async fn distributable_core(&self) -> Option<ActiveCore> {
-        if !self.policy_channel.distributable() {
+        if !self.peer_sync_enabled || !self.policy_channel.distributable() {
             return None;
         }
         if self.rollback.read().await.is_some() {
@@ -191,12 +194,18 @@ pub async fn run_loader(args: Vec<String>) -> Result<(), Box<dyn Error>> {
         return Ok(());
     }
 
-    let config = Config::load();
+    let config = Config::try_load()?;
     if !config.loader.enabled {
         return Err(std::io::Error::other("loader disabled in config").into());
     }
 
     let keys = loader_keys(&config)?;
+    if let Err(err) = &keys.trust_key {
+        tracing::warn!(
+            error = %err,
+            "no update trust key: staged core updates are refused and peer sync is unavailable"
+        );
+    }
     let loader_root = resolve_loader_root(&config.loader)?;
     let current_binary = current_binary_path(&loader_root);
     let current_metadata = current_metadata_path(&loader_root);
@@ -211,7 +220,7 @@ pub async fn run_loader(args: Vec<String>) -> Result<(), Box<dyn Error>> {
 
     let initial_core = load_or_seed_active_core(
         &config,
-        &keys.artifact_key,
+        &keys.seal_key,
         &current_binary,
         &current_metadata,
         &current_signature,
@@ -234,7 +243,7 @@ pub async fn run_loader(args: Vec<String>) -> Result<(), Box<dyn Error>> {
 
     let pending_rollback = load_pending_rollback(
         &loader_root,
-        &keys.artifact_key,
+        &keys.seal_key,
         &initial_core,
         config.loader.rollback_window_ms,
     )
@@ -248,6 +257,7 @@ pub async fn run_loader(args: Vec<String>) -> Result<(), Box<dyn Error>> {
     let shared_state = LoaderSharedState {
         agent_id: config.agent_id.clone(),
         policy_channel: config.update.local_channel.clone(),
+        peer_sync_enabled: config.loader.peer_sync_enabled,
         transfer_advertise_addr,
         current: Arc::new(RwLock::new(Some(initial_core.clone()))),
         rollback: Arc::new(RwLock::new(pending_rollback.clone())),
@@ -291,6 +301,7 @@ pub async fn run_loader(args: Vec<String>) -> Result<(), Box<dyn Error>> {
         current = %initial_core.binary_path.display(),
         version = %initial_core.metadata.version,
         channel = %initial_core.metadata.channel,
+        peer_sync = config.loader.peer_sync_enabled,
         "tracey loader started"
     );
     if let Some(pending) = pending_rollback {
@@ -315,7 +326,7 @@ pub async fn run_loader(args: Vec<String>) -> Result<(), Box<dyn Error>> {
 
                 if let Some(restored) = rollback_after_crash(
                     &loader_root,
-                    &keys.artifact_key,
+                    &keys.seal_key,
                     shared_state.clone(),
                     config.loader.rollback_window_ms,
                 )
@@ -332,7 +343,8 @@ pub async fn run_loader(args: Vec<String>) -> Result<(), Box<dyn Error>> {
                 if let Some(request) = supervisor::read_update_request(&update_dir).await {
                     if let Err(err) = apply_supervisor_request(
                         &config,
-                        &keys.artifact_key,
+                        keys.trust_key.as_ref().ok(),
+                        &keys.seal_key,
                         &loader_root,
                         &update_dir,
                         shared_state.clone(),
@@ -495,7 +507,8 @@ pub async fn run_loader(args: Vec<String>) -> Result<(), Box<dyn Error>> {
                 if let Some(request) = supervisor::read_update_request(&update_dir).await {
                     match apply_supervisor_request(
                         &config,
-                        &keys.artifact_key,
+                        keys.trust_key.as_ref().ok(),
+                        &keys.seal_key,
                         &loader_root,
                         &update_dir,
                         shared_state.clone(),
@@ -518,7 +531,9 @@ pub async fn run_loader(args: Vec<String>) -> Result<(), Box<dyn Error>> {
                     config.loader.rollback_window_ms,
                 )
                 .await;
-                if should_attempt_peer_sync(&config, shared_state.clone(), &last_sync_attempt).await {
+                if let Some(trust_key) = keys.trust_key.as_ref().ok()
+                    && should_attempt_peer_sync(&config, shared_state.clone(), &last_sync_attempt).await
+                {
                     if let Some(candidate) = choose_best_peer(
                         &peers,
                         shared_state.clone(),
@@ -529,7 +544,8 @@ pub async fn run_loader(args: Vec<String>) -> Result<(), Box<dyn Error>> {
                         last_sync_attempt = Some((candidate.announcement.version.clone(), now_ms()));
                         match sync_from_peer(
                             &config,
-                            &keys.artifact_key,
+                            trust_key,
+                            &keys.seal_key,
                             &loader_root,
                             &update_dir,
                             shared_state.clone(),
@@ -570,8 +586,13 @@ pub async fn run_loader(args: Vec<String>) -> Result<(), Box<dyn Error>> {
     Ok(())
 }
 
+/// Resolves the loader's keys and enforces the peer-sync trust rule.
+///
+/// Fails when `loader.peer_sync_enabled` is on without a usable trust key, so
+/// a node can never pull peer cores verified with a weak or published key
+/// (TRACEY-NMSTT-G01).
 fn loader_keys(config: &Config) -> Result<LoaderKeys, std::io::Error> {
-    let artifact_key = if !config.update.shared_key.trim().is_empty() {
+    let seal_key = if !config.update.shared_key.trim().is_empty() {
         config.update.shared_key.clone()
     } else if !config.discovery.shared_key.trim().is_empty() {
         config.discovery.shared_key.clone()
@@ -584,17 +605,33 @@ fn loader_keys(config: &Config) -> Result<LoaderKeys, std::io::Error> {
     let gossip_key = if !config.discovery.shared_key.trim().is_empty() {
         config.discovery.shared_key.clone()
     } else {
-        artifact_key.clone()
+        seal_key.clone()
     };
 
+    let trust_key = TrustKey::from_config(config);
+    if config.loader.peer_sync_enabled
+        && let Err(err) = &trust_key
+    {
+        return Err(std::io::Error::other(format!(
+            "loader.peer_sync_enabled requires an operator-provisioned update trust key: {err}"
+        )));
+    }
+
     Ok(LoaderKeys {
-        artifact_key,
+        seal_key,
+        trust_key,
         gossip_key,
     })
 }
 
 struct LoaderKeys {
-    artifact_key: String,
+    /// Seals the locally installed core on disk (tamper and corruption check
+    /// between restarts). It is never used to accept code from elsewhere.
+    seal_key: String,
+    /// Operator trust key; the only key that peer-fetched cores and staged
+    /// update requests are verified with.
+    trust_key: Result<TrustKey, update::TrustKeyError>,
+    /// MACs loader gossip announcements.
     gossip_key: String,
 }
 
@@ -1364,7 +1401,8 @@ async fn build_loader_announcement(
     let current = shared.current.read().await.clone();
     let rollback_pending = shared.rollback_pending().await;
     let (version, blake3, channel, distributable) = if let Some(active) = current {
-        let distributable = !rollback_pending
+        let distributable = shared.peer_sync_enabled
+            && !rollback_pending
             && shared.policy_channel.distributable()
             && active.metadata.channel.distributable();
         (
@@ -1606,7 +1644,7 @@ async fn should_attempt_peer_sync(
     shared: Arc<LoaderSharedState>,
     last_sync_attempt: &Option<(String, u64)>,
 ) -> bool {
-    if shared.rollback_pending().await {
+    if !config.loader.peer_sync_enabled || shared.rollback_pending().await {
         return false;
     }
     if !config.update.local_channel.distributable() {
@@ -1692,6 +1730,7 @@ async fn choose_best_peer(
 
 async fn sync_from_peer(
     config: &Config,
+    trust_key: &TrustKey,
     artifact_key: &str,
     loader_root: &Path,
     update_dir: &Path,
@@ -1709,7 +1748,7 @@ async fn sync_from_peer(
 
     let fetched = match fetch_peer_core(
         &base_addr,
-        artifact_key,
+        trust_key,
         config.loader.request_timeout_ms,
         &staging_dir_path(loader_root),
     )
@@ -1833,15 +1872,16 @@ fn normalize_peer_transfer_addr(raw: Option<&str>, source_ip: IpAddr) -> Option<
     Some(format!("http://{}", raw))
 }
 
+/// Downloads a peer's core and verifies it against the operator trust key.
+///
+/// Only the verified in-memory bytes are written to the private staging
+/// directory; nothing from the peer touches disk before verification.
 async fn fetch_peer_core(
     base_addr: &str,
-    artifact_key: &str,
+    trust_key: &TrustKey,
     timeout_ms: u64,
     staging_dir: &Path,
 ) -> Result<FetchedCore, PeerFetchError> {
-    fs::create_dir_all(staging_dir)
-        .await
-        .map_err(|err| PeerFetchError::Transport(err.to_string()))?;
     let client = reqwest::Client::builder()
         .timeout(Duration::from_millis(timeout_ms))
         .build()
@@ -1910,27 +1950,20 @@ async fn fetch_peer_core(
 
     let (metadata_bytes, signature, bundle_bytes) =
         tokio::try_join!(metadata_request, signature_request, bundle_request)?;
-    let metadata = update::verify_signed_artifacts(
+    let metadata = update::verify_trusted_artifacts(
         &metadata_bytes,
         &bundle_bytes,
         signature.trim(),
-        artifact_key,
+        trust_key,
     )
     .map_err(|err| PeerFetchError::Verification(err.to_string()))?;
     validate_local_metadata(&metadata)
         .map_err(|err| PeerFetchError::Verification(err.to_string()))?;
 
-    let staged_path = staging_dir.join(format!(
-        "tracey-core-{}-{}",
-        metadata.version.replace('/', "_"),
-        metadata.blake3,
-    ));
-    update::write_atomic(&staged_path, &bundle_bytes)
-        .await
-        .map_err(|err| PeerFetchError::Transport(err.to_string()))?;
-    ensure_executable(&staged_path)
-        .await
-        .map_err(|err| PeerFetchError::Transport(err.to_string()))?;
+    let staged_path =
+        update::stage_verified_bytes(staging_dir, &staged_core_name(&metadata), &bundle_bytes)
+            .await
+            .map_err(|err| PeerFetchError::Transport(err.to_string()))?;
 
     Ok(FetchedCore {
         staged_path,
@@ -1940,14 +1973,31 @@ async fn fetch_peer_core(
     })
 }
 
+fn staged_core_name(metadata: &UpdateMetadata) -> String {
+    format!(
+        "tracey-core-{}-{}",
+        metadata.version.replace(['/', '\\'], "_"),
+        metadata.blake3,
+    )
+}
+
 fn join_loader_url(base: &str, path: &str) -> String {
     let base = base.trim_end_matches('/');
     let path = path.trim_start_matches('/');
     format!("{}/{}", base, path)
 }
 
+/// Activates a core that the running Tracey core staged in the update
+/// directory.
+///
+/// The request must carry a signature made with the operator trust key; an
+/// unsigned request, or any request when no trust key is provisioned, is
+/// refused. The verified bytes are copied into the loader's private staging
+/// directory and that copy is what runs.
+#[allow(clippy::too_many_arguments)]
 async fn apply_supervisor_request(
     config: &Config,
+    trust_key: Option<&TrustKey>,
     artifact_key: &str,
     loader_root: &Path,
     update_dir: &Path,
@@ -1955,28 +2005,27 @@ async fn apply_supervisor_request(
     child: &mut ManagedChild,
     request: SupervisorRequest,
 ) -> Result<(), Box<dyn Error>> {
+    let trust_key = trust_key.ok_or_else(|| {
+        std::io::Error::other(
+            "staged core update refused: update.shared_key is not an operator-provisioned trust key",
+        )
+    })?;
     let metadata = request
         .metadata()
         .ok_or_else(|| std::io::Error::other("supervisor request missing metadata"))?;
     if metadata.channel != config.update.local_channel {
         return Err(std::io::Error::other("supervisor request channel mismatch").into());
     }
-
-    let bundle_path = PathBuf::from(&request.binary_path);
-    let bundle_bytes = fs::read(&bundle_path).await?;
-    let metadata_bytes = update::serialize_metadata(&metadata)?;
-    let signature = if request.signature.trim().is_empty() {
-        update::sign_metadata_bytes(&metadata_bytes, &bundle_bytes, artifact_key)
-    } else {
-        request.signature.trim().to_string()
-    };
-    update::verify_signed_artifacts(&metadata_bytes, &bundle_bytes, &signature, artifact_key)?;
+    let verified =
+        supervisor::verify_update_request(&request, trust_key, &staging_dir_path(loader_root))
+            .await?;
+    validate_local_metadata(&verified.metadata)?;
 
     let fetched = FetchedCore {
-        staged_path: bundle_path,
-        metadata,
-        metadata_bytes,
-        signature,
+        staged_path: verified.staged_path,
+        metadata: verified.metadata,
+        metadata_bytes: verified.metadata_bytes,
+        signature: verified.signature,
     };
     let threats = shared.threats.clone();
 
@@ -2020,6 +2069,9 @@ async fn apply_fetched_core(
         .await
         .clone()
         .ok_or_else(|| std::io::Error::other("loader lost active core state"))?;
+    // Hash the staged file again right before it runs: it must still be the
+    // exact bytes whose signature was verified.
+    update::reverify_staged_binary(&fetched.staged_path, &fetched.metadata.blake3).await?;
     let previous_backup = snapshot_current_for_rollback(loader_root, &current_active).await?;
     let staged_path = fetched.staged_path.clone();
     let staged_cleanup_path = staged_path.clone();
@@ -2355,6 +2407,7 @@ mod tests {
         let shared = Arc::new(LoaderSharedState {
             agent_id: "agent-a".to_string(),
             policy_channel: update::UpdateChannel::Production,
+            peer_sync_enabled: true,
             transfer_advertise_addr: "http://127.0.0.1:47988".to_string(),
             current: Arc::new(RwLock::new(Some(current.clone()))),
             rollback: Arc::new(RwLock::new(Some(PendingRollback {
@@ -2461,6 +2514,7 @@ mod tests {
         let shared = Arc::new(LoaderSharedState {
             agent_id: "agent-a".to_string(),
             policy_channel: update::UpdateChannel::Production,
+            peer_sync_enabled: true,
             transfer_advertise_addr: "http://127.0.0.1:47988".to_string(),
             current: Arc::new(RwLock::new(Some(current.clone()))),
             rollback: Arc::new(RwLock::new(Some(PendingRollback {
@@ -2526,6 +2580,7 @@ mod tests {
         let shared = Arc::new(LoaderSharedState {
             agent_id: "agent-a".to_string(),
             policy_channel: update::UpdateChannel::Production,
+            peer_sync_enabled: true,
             transfer_advertise_addr: "http://127.0.0.1:47988".to_string(),
             current: Arc::new(RwLock::new(Some(current.clone()))),
             rollback: Arc::new(RwLock::new(None)),
@@ -2652,6 +2707,273 @@ mod tests {
             &announcement,
             "shared-key"
         ));
+    }
+
+    fn operator_key() -> String {
+        update::tests::operator_key()
+    }
+
+    fn peer_sync_config(update_key: &str) -> Config {
+        let mut config = Config::default();
+        config.loader.peer_sync_enabled = true;
+        config.update.shared_key = update_key.to_string();
+        config.discovery.shared_key = operator_key();
+        config
+    }
+
+    #[test]
+    fn peer_sync_is_off_by_default() {
+        assert!(!Config::default().loader.peer_sync_enabled);
+    }
+
+    #[test]
+    fn loader_refuses_peer_sync_with_repo_or_reused_key() {
+        for key in [
+            "",
+            update::PLACEHOLDER_SHARED_KEY,
+            update::PUBLISHED_TEST_FIXTURE_KEY,
+        ] {
+            let mut config = peer_sync_config(key);
+            if key.is_empty() {
+                config.discovery.shared_key = update::PLACEHOLDER_SHARED_KEY.to_string();
+            }
+            let err = loader_keys(&config)
+                .err()
+                .expect("peer sync must not start without a trust key");
+            assert!(err.to_string().contains("peer_sync_enabled"), "{err}");
+        }
+
+        let reused = operator_key();
+        let mut config = peer_sync_config(&reused);
+        config.discovery.shared_key = reused.clone();
+        assert!(loader_keys(&config).is_err());
+
+        let keys = loader_keys(&peer_sync_config(&operator_key())).expect("operator key works");
+        assert!(keys.trust_key.is_ok());
+    }
+
+    #[test]
+    fn loader_without_peer_sync_runs_with_local_seal_only() {
+        // A default install keeps running its installed core, but has no
+        // trust key and so accepts no code from elsewhere.
+        let keys = loader_keys(&Config::default()).expect("default loader starts");
+        assert!(keys.trust_key.is_err());
+        assert_eq!(keys.seal_key, update::PLACEHOLDER_SHARED_KEY);
+    }
+
+    #[tokio::test]
+    async fn disabled_peer_sync_neither_advertises_nor_serves_the_core() {
+        let loader_root = unique_test_dir("no-peer-sync");
+        let core = write_signed_core(
+            &current_binary_path(&loader_root),
+            &current_metadata_path(&loader_root),
+            &current_signature_path(&loader_root),
+            "1.0.0",
+            &operator_key(),
+        )
+        .await;
+        let threats = loader_threat::LoaderThreatHub::from_config(&LoaderConfig {
+            state_dir: loader_root.clone(),
+            ..LoaderConfig::default()
+        })
+        .await
+        .expect("threat hub");
+        let shared = Arc::new(LoaderSharedState {
+            agent_id: "agent-a".to_string(),
+            policy_channel: UpdateChannel::Production,
+            peer_sync_enabled: false,
+            transfer_advertise_addr: "http://127.0.0.1:47988".to_string(),
+            current: Arc::new(RwLock::new(Some(core))),
+            rollback: Arc::new(RwLock::new(None)),
+            threats,
+            probe_watch: ProbeWatchHandle::memory_only("loader_transfer"),
+        });
+
+        assert!(shared.distributable_core().await.is_none());
+        let announcement = build_loader_announcement(shared.clone(), "gossip-key").await;
+        assert!(!announcement.distributable);
+        assert!(announcement.transfer_addr.is_none());
+        let config = Config::default();
+        assert!(!should_attempt_peer_sync(&config, shared, &None).await);
+
+        let _ = fs::remove_dir_all(&loader_root).await;
+    }
+
+    /// Serves one signed core over the loader transfer routes.
+    async fn serve_core(
+        metadata_bytes: Vec<u8>,
+        signature: String,
+        bundle: Vec<u8>,
+    ) -> (String, tokio::task::JoinHandle<()>) {
+        let app = Router::new()
+            .route(
+                LOADER_METADATA_ROUTE,
+                get(move || {
+                    let body = metadata_bytes.clone();
+                    async move { body }
+                }),
+            )
+            .route(
+                LOADER_SIGNATURE_ROUTE,
+                get(move || {
+                    let body = signature.clone();
+                    async move { body }
+                }),
+            )
+            .route(
+                LOADER_BUNDLE_ROUTE,
+                get(move || {
+                    let body = bundle.clone();
+                    async move { body }
+                }),
+            );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind test peer");
+        let addr = listener.local_addr().expect("peer addr");
+        let handle = tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+        (format!("http://{addr}"), handle)
+    }
+
+    fn signed_core(key: &str, version: &str) -> (Vec<u8>, String, Vec<u8>) {
+        let bundle = format!("#!/bin/sh\n# peer core {version}\nexit 0\n").into_bytes();
+        let metadata = update::build_metadata(
+            version,
+            std::env::consts::OS,
+            std::env::consts::ARCH,
+            &bundle,
+            UpdateChannel::Production,
+        );
+        let metadata_bytes = update::serialize_metadata(&metadata).expect("metadata");
+        let signature = update::sign_metadata_bytes(&metadata_bytes, &bundle, key);
+        (metadata_bytes, signature, bundle)
+    }
+
+    #[tokio::test]
+    async fn peer_core_signed_with_repo_key_is_refused_and_never_staged() {
+        let staging = unique_test_dir("peer-repo-key").join("staging");
+        let operator = TrustKey::new(&operator_key()).expect("operator key");
+        for repo_key in [
+            update::PLACEHOLDER_SHARED_KEY,
+            update::PUBLISHED_TEST_FIXTURE_KEY,
+        ] {
+            let (metadata, signature, bundle) = signed_core(repo_key, "99.0.0");
+            let (base, handle) = serve_core(metadata, signature, bundle).await;
+            let err = fetch_peer_core(&base, &operator, 3000, &staging)
+                .await
+                .expect_err("repo-key core must be refused");
+            assert!(
+                err.suspicious(),
+                "refusal must count as a verification failure"
+            );
+            handle.abort();
+        }
+        let staged = std::fs::read_dir(&staging)
+            .map(|entries| entries.count())
+            .unwrap_or(0);
+        assert_eq!(staged, 0, "a refused core must not reach disk");
+        let _ = fs::remove_dir_all(staging.parent().unwrap()).await;
+    }
+
+    #[tokio::test]
+    async fn peer_core_signed_with_operator_key_is_staged_byte_for_byte() {
+        let root = unique_test_dir("peer-operator-key");
+        let staging = root.join("staging");
+        let key = operator_key();
+        let operator = TrustKey::new(&key).expect("operator key");
+        let (metadata, signature, bundle) = signed_core(&key, "99.0.1");
+        let (base, handle) = serve_core(metadata, signature, bundle.clone()).await;
+        let fetched = fetch_peer_core(&base, &operator, 3000, &staging)
+            .await
+            .expect("operator-signed core verifies");
+        handle.abort();
+        assert_eq!(std::fs::read(&fetched.staged_path).unwrap(), bundle);
+        update::reverify_staged_binary(&fetched.staged_path, &fetched.metadata.blake3)
+            .await
+            .expect("staged copy is the signed bytes");
+        let _ = fs::remove_dir_all(&root).await;
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn staged_update_request_is_refused_without_trust_key() {
+        let loader_root = unique_test_dir("request-no-key");
+        let update_dir = loader_root.join("updates");
+        let key = operator_key();
+        let core = write_signed_core(
+            &current_binary_path(&loader_root),
+            &current_metadata_path(&loader_root),
+            &current_signature_path(&loader_root),
+            "1.0.0",
+            &key,
+        )
+        .await;
+        let threats = loader_threat::LoaderThreatHub::from_config(&LoaderConfig {
+            state_dir: loader_root.clone(),
+            ..LoaderConfig::default()
+        })
+        .await
+        .expect("threat hub");
+        let shared = Arc::new(LoaderSharedState {
+            agent_id: "agent-a".to_string(),
+            policy_channel: UpdateChannel::Production,
+            peer_sync_enabled: false,
+            transfer_advertise_addr: "http://127.0.0.1:47988".to_string(),
+            current: Arc::new(RwLock::new(Some(core.clone()))),
+            rollback: Arc::new(RwLock::new(None)),
+            threats,
+            probe_watch: ProbeWatchHandle::memory_only("loader_transfer"),
+        });
+        let mut child = ManagedChild {
+            child: Command::new("true")
+                .spawn()
+                .expect("spawn placeholder child"),
+            shutdown_path: loader_root.join("shutdown.token"),
+            shutdown_token: "token".to_string(),
+        };
+        let (metadata, signature, bundle) = signed_core(&key, "2.0.0");
+        let parsed: UpdateMetadata = serde_json::from_slice(&metadata).unwrap();
+        fs::create_dir_all(&update_dir).await.unwrap();
+        let next = update_dir.join("tracey.next");
+        fs::write(&next, &bundle).await.unwrap();
+        let request = SupervisorRequest {
+            binary_path: next.display().to_string(),
+            version: parsed.version.clone(),
+            os: parsed.os.clone(),
+            arch: parsed.arch.clone(),
+            channel: parsed.channel.clone(),
+            blake3: parsed.blake3.clone(),
+            signature,
+        };
+
+        let err = apply_supervisor_request(
+            &Config::default(),
+            None,
+            &key,
+            &loader_root,
+            &update_dir,
+            shared.clone(),
+            &mut child,
+            request,
+        )
+        .await
+        .expect_err("no trust key means no staged updates");
+        assert!(err.to_string().contains("trust key"), "{err}");
+        assert_eq!(
+            shared
+                .current
+                .read()
+                .await
+                .as_ref()
+                .unwrap()
+                .metadata
+                .version,
+            "1.0.0"
+        );
+        let _ = child.child.wait().await;
+        let _ = fs::remove_dir_all(&loader_root).await;
     }
 
     fn unique_test_dir(label: &str) -> PathBuf {
