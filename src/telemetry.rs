@@ -1209,6 +1209,147 @@ fn grpc_status_to_http(code: tonic::Code) -> StatusCode {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use opentelemetry_proto::tonic::collector::metrics::v1::metrics_service_client::MetricsServiceClient;
+    use opentelemetry_proto::tonic::common::v1::{AnyValue, any_value};
+    use opentelemetry_proto::tonic::metrics::v1::{ResourceMetrics, ScopeMetrics};
+
+    fn smoke_request() -> ExportMetricsServiceRequest {
+        ExportMetricsServiceRequest {
+            resource_metrics: vec![ResourceMetrics {
+                resource: Some(Resource {
+                    attributes: vec![KeyValue {
+                        key: "service.name".to_string(),
+                        value: Some(AnyValue {
+                            value: Some(any_value::Value::StringValue("smoke".to_string())),
+                        }),
+                    }],
+                    ..Default::default()
+                }),
+                scope_metrics: vec![ScopeMetrics {
+                    metrics: vec![Metric {
+                        name: "tracey_smoke_gauge".to_string(),
+                        data: Some(Data::Gauge(Gauge {
+                            data_points: vec![NumberDataPoint {
+                                value: Some(NumberValue::AsDouble(1.0)),
+                                ..Default::default()
+                            }],
+                        })),
+                        ..Default::default()
+                    }],
+                    ..Default::default()
+                }],
+                ..Default::default()
+            }],
+        }
+    }
+
+    /// Starts the OTLP gRPC service on an ephemeral loopback port and
+    /// returns a connected client.
+    async fn grpc_client(
+        auth: &crate::config::AuthConfig,
+        listener: &crate::shutdown::ShutdownListener,
+    ) -> MetricsServiceClient<tonic::transport::Channel> {
+        let storage_cfg = crate::config::StorageConfig {
+            log_path: std::env::temp_dir().join(format!(
+                "tracey-otlp-smoke-{}-{}.jsonl",
+                std::process::id(),
+                crate::event::now_ms()
+            )),
+            ..crate::config::StorageConfig::default()
+        };
+        let storage = Storage::new(storage_cfg, listener.clone())
+            .await
+            .expect("storage starts");
+        let config = crate::config::Config::default();
+        let service = OtlpService::new(
+            EventBus::new(64),
+            storage,
+            config.telemetry.clone(),
+            Arc::new(MetricRouter::new(false, Duration::from_secs(1))),
+            Arc::new(tokio::sync::RwLock::new(GovernanceState::from_config(
+                &config,
+            ))),
+            AuthSystem::from_config(auth).otlp_grpc_gate(),
+            ProbeWatchHandle::memory_only("otlp_grpc"),
+        );
+        let addr = std::net::TcpListener::bind("127.0.0.1:0")
+            .and_then(|probe| probe.local_addr())
+            .expect("free port");
+        let mut stop = listener.clone();
+        tokio::spawn(async move {
+            let _ = tonic::transport::Server::builder()
+                .add_service(MetricsServiceServer::new(service))
+                .serve_with_shutdown(addr, async move { stop.wait().await })
+                .await;
+        });
+        for _ in 0..50 {
+            if let Ok(client) = MetricsServiceClient::connect(format!("http://{addr}")).await {
+                return client;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        panic!("OTLP gRPC server did not start");
+    }
+
+    #[tokio::test]
+    async fn otlp_grpc_export_round_trips() {
+        // Exercises the tonic transport, the generated OTLP service and the
+        // prost codec end to end.
+        let (shutdown, listener) = crate::shutdown::Shutdown::new();
+        let auth = crate::config::AuthConfig::default();
+        let mut client = grpc_client(&auth, &listener).await;
+        let response = client
+            .export(smoke_request())
+            .await
+            .expect("export succeeds with auth off");
+        assert!(response.into_inner().partial_success.is_none());
+        shutdown.trigger();
+    }
+
+    #[tokio::test]
+    async fn otlp_grpc_auth_uses_request_metadata() {
+        let token = format!(
+            "smoke-token-{}-{}",
+            std::process::id(),
+            crate::event::now_ms()
+        );
+        let auth = crate::config::AuthConfig {
+            mode: "token".to_string(),
+            protect_otlp_grpc: true,
+            token: crate::config::TokenAuthConfig {
+                static_token: Some(token.clone()),
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        let (shutdown, listener) = crate::shutdown::Shutdown::new();
+        let mut client = grpc_client(&auth, &listener).await;
+
+        let status = client
+            .export(smoke_request())
+            .await
+            .expect_err("missing token must be refused");
+        assert_eq!(status.code(), tonic::Code::Unauthenticated);
+
+        let mut request = tonic::Request::new(smoke_request());
+        request.metadata_mut().insert(
+            "authorization",
+            format!("Bearer {token}").parse().expect("metadata value"),
+        );
+        client
+            .export(request)
+            .await
+            .expect("a valid token is accepted");
+        shutdown.trigger();
+    }
+
+    #[test]
+    fn otlp_protobuf_round_trips_through_prost() {
+        let request = smoke_request();
+        let bytes = request.encode_to_vec();
+        let decoded = ExportMetricsServiceRequest::decode(bytes.as_slice()).expect("decodes");
+        assert_eq!(decoded, request);
+    }
 
     #[test]
     fn parse_metric_line_parses_labels_and_value() {
