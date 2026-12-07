@@ -143,6 +143,7 @@ Important behaviour:
 - if `discovery.shared_key` is blank after overrides, sanitisation disables discovery entirely
 - the code warns if the default development key is still in use
 - discovery gossip is authenticated but not encrypted
+- receivers accept datagrams up to the UDP maximum (65,507 bytes). A sender keeps each announcement within 48 KiB: if the ban, ban-probe and fault advertisements would push it past that, the oldest entries are left out of that round, the newest are kept, and a warning is logged. The production maxima (256 advertised bans and 64 faults) fit without trimming. Earlier releases used a 4 KiB receive buffer, so a node with more than about 30 bans or 15 faults stopped being heard
 
 ### Inventory
 

@@ -123,11 +123,22 @@ pub async fn run_supervisor() -> Result<(), Box<dyn std::error::Error>> {
     let mut backoff = Duration::from_millis(500);
     let mut child = spawn_child(&current_binary, &args, &update_dir, None).await?;
     let mut tick = tokio::time::interval(Duration::from_millis(1000));
+    let mut termination = crate::shutdown::TerminationSignals::install();
 
     tracing::info!("supervisor started");
 
     loop {
         tokio::select! {
+            reason = termination.recv() => {
+                // Stop the child cooperatively, then exit, instead of dying on
+                // SIGTERM and orphaning it (TRACEY-NMSTT-G08).
+                tracing::info!(?reason, "supervisor shutting down");
+                request_shutdown(&child.shutdown_path, &child.shutdown_token).await;
+                if tokio::time::timeout(handoff_timeout, child.child.wait()).await.is_err() {
+                    let _ = child.child.kill().await;
+                }
+                return Ok(());
+            }
             status = child.child.wait() => {
                 tracing::warn!(code = ?status.ok().and_then(|s| s.code()), "agent exited; restarting");
 

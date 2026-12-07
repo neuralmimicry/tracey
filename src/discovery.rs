@@ -16,7 +16,6 @@ use serde_json::{Map, Value};
 use std::collections::{HashSet, VecDeque};
 use std::net::IpAddr;
 use std::time::Duration;
-use tokio::net::UdpSocket;
 
 const MAX_FUTURE_SKEW_MS: u64 = 30_000;
 const MAX_AGENT_ID_LEN: usize = 128;
@@ -27,6 +26,21 @@ const MAX_TAG_LEN: usize = 64;
 const DISCOVERY_PREVIEW_BYTES: usize = 160;
 const MAX_DISCOVERY_TARGETS: usize = 32;
 const MAX_DISCOVERY_OBSERVED_PEERS: usize = 128;
+
+/// Largest UDP payload an IPv4 datagram can carry.
+///
+/// Gossip receive buffers use this size so the kernel never truncates a
+/// datagram. A truncated announcement fails to parse and is dropped, which
+/// used to silence any node with more than about 30 bans (TRACEY-NMSTT-G07).
+pub const MAX_UDP_PAYLOAD: usize = 65_507;
+
+/// Upper bound for one serialised discovery announcement.
+///
+/// Above this, the sender drops the oldest ban, probe and fault entries
+/// until the signed announcement fits, so presence and election input always
+/// get through. 48 KiB holds the production maxima (256 bans plus 64 faults)
+/// untrimmed and stays inside [`MAX_UDP_PAYLOAD`].
+pub const MAX_ANNOUNCEMENT_BYTES: usize = 48 * 1024;
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct AgentAnnouncement {
@@ -94,13 +108,19 @@ pub async fn spawn_discovery(
         return Ok(());
     }
 
-    let socket = UdpSocket::bind(&config.bind_addr).await?;
+    // Retry while a previous core still holds the port during a handoff.
+    let socket = crate::bind::bind_udp(
+        &config.bind_addr,
+        crate::bind::BindRetry::HANDOFF,
+        &mut shutdown,
+    )
+    .await?;
     socket.set_broadcast(true)?;
 
     let announce_interval = Duration::from_millis(config.announce_interval_ms);
     let ttl = config.ttl_ms;
     let mut ticker = tokio::time::interval(announce_interval);
-    let mut buf = vec![0u8; 4096];
+    let mut buf = vec![0u8; MAX_UDP_PAYLOAD];
     let shared_key = derive_key(&config.shared_key);
     let discovery_targets = parse_discovery_targets(&config.broadcast_addr);
     let mut observed_peer_set: HashSet<String> = HashSet::new();
@@ -138,19 +158,43 @@ pub async fn spawn_discovery(
                     } else {
                         capabilities.clone()
                     };
-                    let announcement = build_announcement(
-                        &agent_id,
-                        &agent_version,
-                        &config,
-                        &announcement_capabilities,
-                        &shared_key,
-                        &role,
-                        status_addr.as_deref(),
+                    let encoded = encode_announcement_within(
+                        MAX_ANNOUNCEMENT_BYTES,
                         ban_advertisement,
                         fault_advertisement,
-                        slurm_snapshot,
+                        |ban, fault| {
+                            build_announcement(
+                                &agent_id,
+                                &agent_version,
+                                &config,
+                                &announcement_capabilities,
+                                &shared_key,
+                                &role,
+                                status_addr.as_deref(),
+                                ban,
+                                fault,
+                                slurm_snapshot.clone(),
+                            )
+                        },
                     );
-                    match serde_json::to_vec(&announcement) {
+                    if let Ok(encoded) = &encoded {
+                        if encoded.dropped_entries > 0 {
+                            tracing::warn!(
+                                dropped = encoded.dropped_entries,
+                                bytes = encoded.payload.len(),
+                                cap = MAX_ANNOUNCEMENT_BYTES,
+                                "discovery announcement trimmed: oldest ban/fault entries not advertised this round"
+                            );
+                        }
+                        if encoded.payload.len() > MAX_ANNOUNCEMENT_BYTES {
+                            tracing::warn!(
+                                bytes = encoded.payload.len(),
+                                cap = MAX_ANNOUNCEMENT_BYTES,
+                                "discovery announcement still exceeds the size cap without ban/fault entries"
+                            );
+                        }
+                    }
+                    match encoded.map(|encoded| encoded.payload) {
                         Ok(payload) => {
                             let mut send_targets = discovery_targets.clone();
                             send_targets.extend(observed_peer_order.iter().cloned());
@@ -342,6 +386,57 @@ fn build_announcement(
         coordinator_epoch: Some(role.epoch),
         score: Some(role.score),
         prometheus_probe: role.prometheus_probe.clone(),
+    }
+}
+
+/// A serialised announcement and how many advertisement entries were left
+/// out to fit the size cap.
+struct EncodedAnnouncement {
+    payload: Vec<u8>,
+    dropped_entries: usize,
+}
+
+/// Serialises the announcement that `build` produces, halving the ban,
+/// probe and fault entry lists (oldest entries go first, because the
+/// advertisement builders sort newest-first) until it fits in `cap` bytes.
+///
+/// `build` must sign what it builds, so every attempt carries a valid MAC
+/// over exactly the entries it contains. When no entries are left the last
+/// payload is returned as is, even if it is still larger than `cap`.
+fn encode_announcement_within(
+    cap: usize,
+    mut ban: Option<crate::tracey_ban::BanAdvertisement>,
+    mut fault: Option<crate::tracey_guard::FaultAdvertisement>,
+    build: impl Fn(
+        Option<crate::tracey_ban::BanAdvertisement>,
+        Option<crate::tracey_guard::FaultAdvertisement>,
+    ) -> AgentAnnouncement,
+) -> Result<EncodedAnnouncement, serde_json::Error> {
+    let entry_count =
+        |ban: &Option<crate::tracey_ban::BanAdvertisement>,
+         fault: &Option<crate::tracey_guard::FaultAdvertisement>| {
+            ban.as_ref()
+                .map(|adv| adv.entries.len() + adv.probe_entries.len())
+                .unwrap_or(0)
+                + fault.as_ref().map(|adv| adv.entries.len()).unwrap_or(0)
+        };
+    let initial = entry_count(&ban, &fault);
+    loop {
+        let payload = serde_json::to_vec(&build(ban.clone(), fault.clone()))?;
+        let remaining = entry_count(&ban, &fault);
+        if payload.len() <= cap || remaining == 0 {
+            return Ok(EncodedAnnouncement {
+                payload,
+                dropped_entries: initial - remaining,
+            });
+        }
+        if let Some(adv) = ban.as_mut() {
+            adv.entries.truncate(adv.entries.len() / 2);
+            adv.probe_entries.truncate(adv.probe_entries.len() / 2);
+        }
+        if let Some(adv) = fault.as_mut() {
+            adv.entries.truncate(adv.entries.len() / 2);
+        }
     }
 }
 
@@ -1433,6 +1528,164 @@ mod tests {
 
             let _ = validate_announcement_semantics(&announcement, 20_000, now_ms());
         }
+    }
+
+    fn sized_role() -> CoordinatorRole {
+        CoordinatorRole {
+            agent_id: "peer-big".to_string(),
+            score: 1,
+            is_coordinator: false,
+            leader_rank: 0,
+            leader_count: 1,
+            epoch: 1,
+            last_update_ms: 1,
+            proxy_agent_id: None,
+            proxy_latency_ms: None,
+            proxy_addr: None,
+            is_prometheus_exporter: false,
+            prometheus_exporter_agent_id: None,
+            prometheus_exporter_addr: None,
+            prometheus_exporter_latency_ms: None,
+            prometheus_exporter_bandwidth_mbps: None,
+            prometheus_probe: None,
+        }
+    }
+
+    /// Ban and fault advertisements sorted newest-first, as the real
+    /// builders return them.
+    fn large_advertisements(
+        bans: usize,
+        faults: usize,
+    ) -> (
+        crate::tracey_ban::BanAdvertisement,
+        crate::tracey_guard::FaultAdvertisement,
+    ) {
+        let now = now_ms();
+        let ban = crate::tracey_ban::BanAdvertisement {
+            ts_ms: now,
+            epoch: 1,
+            entries: (0..bans)
+                .map(|i| crate::tracey_ban::BanAdvertisementEntry {
+                    ip: format!("10.{}.{}.{}", (i >> 16) & 255, (i >> 8) & 255, i & 255),
+                    jail: "sshd-auth".to_string(),
+                    expires_ms: Some(now + 600_000),
+                    ban_count: 3,
+                    last_ban_ms: now - i as u64,
+                })
+                .collect(),
+            probe_entries: Vec::new(),
+        };
+        let fault = crate::tracey_guard::FaultAdvertisement {
+            ts_ms: now,
+            epoch: 1,
+            entries: (0..faults)
+                .map(|i| crate::tracey_guard::FaultAdvertisementEntry {
+                    key: format!("gpu-{i}:ecc:degraded"),
+                    gpu_id: format!("gpu-{i}"),
+                    probe_type: "ecc".to_string(),
+                    state: "degraded".to_string(),
+                    severity: "high".to_string(),
+                    risk: 0.8,
+                    confidence: 0.9,
+                    count: 4,
+                    first_seen_ms: now - 10_000,
+                    last_seen_ms: now - i as u64,
+                })
+                .collect(),
+        };
+        (ban, fault)
+    }
+
+    fn encode_sized(cap: usize, bans: usize, faults: usize, key: &[u8; 32]) -> EncodedAnnouncement {
+        let (ban, fault) = large_advertisements(bans, faults);
+        let config = DiscoveryConfig::default();
+        let capabilities = Capabilities {
+            os: "linux".to_string(),
+            arch: "x86_64".to_string(),
+            cpu_cores: 8,
+            tags: vec!["room:lab".to_string()],
+        };
+        let role = sized_role();
+        encode_announcement_within(cap, Some(ban), Some(fault), |ban, fault| {
+            build_announcement(
+                "peer-big",
+                "1.2.3",
+                &config,
+                &capabilities,
+                key,
+                &role,
+                Some("http://10.0.0.2:48000"),
+                ban,
+                fault,
+                None,
+            )
+        })
+        .expect("announcement serialises")
+    }
+
+    #[test]
+    fn oversized_announcement_is_trimmed_to_fit_and_stays_signed() {
+        let key = derive_key("size-test-key");
+        // Production advertises up to 256 bans; 1024 bans and 128 faults is
+        // well beyond the cap.
+        let encoded = encode_sized(MAX_ANNOUNCEMENT_BYTES, 1024, 128, &key);
+        assert!(encoded.payload.len() <= MAX_ANNOUNCEMENT_BYTES);
+        assert!(encoded.dropped_entries > 0);
+
+        let parsed: AgentAnnouncement =
+            serde_json::from_slice(&encoded.payload).expect("trimmed payload parses");
+        assert!(
+            valid_signature(&parsed, &key),
+            "trimmed payload must stay signed"
+        );
+        let bans = parsed.ban_advertisement.expect("bans kept").entries;
+        assert!(!bans.is_empty());
+        assert_eq!(bans[0].ip, "10.0.0.0", "newest ban is kept first");
+    }
+
+    #[test]
+    fn production_sized_announcement_is_not_trimmed() {
+        let key = derive_key("size-test-key");
+        let encoded = encode_sized(MAX_ANNOUNCEMENT_BYTES, 256, 64, &key);
+        assert_eq!(
+            encoded.dropped_entries,
+            0,
+            "256 bans + 64 faults ({} bytes) must fit",
+            encoded.payload.len()
+        );
+        assert!(
+            encoded.payload.len() > 4096,
+            "this is the size that a 4 KiB buffer used to truncate"
+        );
+        assert!(encoded.payload.len() <= MAX_ANNOUNCEMENT_BYTES);
+    }
+
+    #[tokio::test]
+    async fn maximum_size_announcement_round_trips_over_udp() {
+        let key = derive_key("size-test-key");
+        let encoded = encode_sized(MAX_ANNOUNCEMENT_BYTES, 1024, 128, &key);
+        let receiver = tokio::net::UdpSocket::bind("127.0.0.1:0")
+            .await
+            .expect("bind receiver");
+        let sender = tokio::net::UdpSocket::bind("127.0.0.1:0")
+            .await
+            .expect("bind sender");
+        let target = receiver.local_addr().unwrap();
+
+        // The old 4 KiB buffer: the kernel truncates and the parse fails.
+        sender.send_to(&encoded.payload, target).await.unwrap();
+        let mut small = vec![0u8; 4096];
+        let (size, _) = receiver.recv_from(&mut small).await.unwrap();
+        assert_eq!(size, 4096);
+        assert!(serde_json::from_slice::<AgentAnnouncement>(&small[..size]).is_err());
+
+        // The new buffer receives the whole datagram.
+        sender.send_to(&encoded.payload, target).await.unwrap();
+        let mut buf = vec![0u8; MAX_UDP_PAYLOAD];
+        let (size, _) = receiver.recv_from(&mut buf).await.unwrap();
+        assert_eq!(size, encoded.payload.len());
+        let parsed: AgentAnnouncement = serde_json::from_slice(&buf[..size]).expect("parses");
+        assert!(valid_signature(&parsed, &key));
     }
 
     #[test]
