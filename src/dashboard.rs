@@ -62,7 +62,7 @@ pub fn run_tracey_tui(args: Vec<String>) -> Result<(), Box<dyn Error>> {
 }
 
 fn run_dashboard(args: Vec<String>, invocation: &str) -> Result<(), Box<dyn Error>> {
-    let config = Config::load();
+    let config = Config::try_load()?;
     let mut options = TopOptions::parse(&args, &config)?;
     if options.show_help {
         print_help(&config, invocation);

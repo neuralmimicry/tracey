@@ -11,6 +11,9 @@ Configuration is loaded in this order:
 Practical implications:
 
 - if `TRACEY_CONFIG` is unset, Tracey runs entirely from compiled defaults plus any recognised environment overrides
+- if `TRACEY_CONFIG` is set but the file cannot be read or is not valid JSON for the schema, every entry point (`tracey`, `tracey-loader`, `tracey --supervisor`, the CLI and the dashboard) exits non-zero with the file path and the error position. Earlier releases logged a hidden warning and ran on the insecure defaults instead. Parser messages mask quoted values so a mistyped secret is not echoed
+- an unknown `auth.mode` (after `TRACEY_AUTH_MODE`) is also refused at load time, because it used to mean "auth off"
+- a running core that re-reads its config for governance keeps its current state, and logs a warning, when the file has become invalid; it does not exit
 - the JSON file may omit any field because the config structs use `serde(default)`
 - environment overrides are selective rather than exhaustive; they cover the most operationally significant knobs, not every field in the schema
 - sanitisation is always the final step, so out-of-range values are clamped and some invalid subsystem combinations are disabled automatically
@@ -131,7 +134,7 @@ Operational notes:
 | `discovery.bind_addr` | `0.0.0.0:47990` | Local UDP bind address. |
 | `discovery.broadcast_addr` | `255.255.255.255:47990` | Broadcast destination. |
 | `discovery.advertise_addr` | `null` | Optional explicit address advertised to peers. |
-| `discovery.shared_key` | `tracey-dev-key-change-me` | Shared secret used for MAC validation. |
+| `discovery.shared_key` | `tracey-dev-key-change-me` | Shared secret used for MAC validation. The default is public; set your own. |
 | `discovery.announce_interval_ms` | `1500` | Gossip interval. |
 | `discovery.ttl_ms` | `10_000` | Peer-entry validity period. |
 
@@ -579,10 +582,19 @@ Important behaviour:
 
 | Field | Default | Notes |
 | --- | --- | --- |
-| `auth.mode` | `off` | Supported modes are effectively `off` and `oidc`. Any other string falls back to `off`. |
-| `auth.protect_status` | `true` | Only meaningful when `auth.mode=oidc`. |
-| `auth.protect_otlp_http` | `true` | Only meaningful when `auth.mode=oidc`. |
-| `auth.protect_otlp_grpc` | `false` | Only meaningful when `auth.mode=oidc`. |
+| `auth.mode` | `off` | `off`, `token` or `oidc` (case-insensitive). Any other value is a load error. |
+| `auth.protect_status` | `true` | When `auth.mode` is `token` or `oidc`, `false` opens the read-only status routes (`/status`, `/health`, `/ready`, `/tracey_ban`, `/tracey_guard`, `/probe_watch`) without a token. It never opens control routes. |
+| `auth.protect_otlp_http` | `true` | Requires a `tracey:use` token on OTLP/HTTP ingest when auth is on. |
+| `auth.protect_otlp_grpc` | `false` | Requires a `tracey:use` token on OTLP/gRPC ingest when auth is on. |
+| `auth.token.session_url` | `null` | Central session endpoint used to resolve bearer tokens in `token` mode. |
+| `auth.token.static_token` | `null` | Service token accepted in `token` mode; it resolves to an admin identity with `tracey:control`. |
+
+Control routes (`POST /control/tracey_ban`, `POST /control/tracey_guard`) have their own gate, which no `protect_*` flag relaxes:
+
+- with `auth.mode` `token` or `oidc`, a bearer token whose identity holds `tracey:control` is always required; a missing or invalid token gets `401` and an insufficient one `403`
+- with `auth.mode=off`, only loopback callers (`127.0.0.1`, `::1`) are served and every other caller gets `403`, so a local operator can still use the CLI
+
+The `tracey` CLI sends `--token`, `TRACEY_STATUS_TOKEN` or `TRACEY_AUTH_BEARER` when given. Otherwise it sends the service's own `auth.token.static_token`, but only to this node's configured status address, never to an `--addr` or `TRACEY_STATUS_ADDR` override.
 
 ### OIDC settings
 
@@ -612,7 +624,7 @@ Important behaviour:
 | `update.signature_name` | `tracey.update.sig` | Signature filename. |
 | `update.metadata_name` | `tracey.update.meta.json` | Metadata filename. |
 | `update.local_channel` | `production` | Local policy channel. |
-| `update.shared_key` | `tracey-dev-key-change-me` | Shared secret used for bundle verification. |
+| `update.shared_key` | empty | Operator-provisioned update trust key. Every path that runs a new core verifies against it; see "Update trust key" below. |
 | `update.poll_interval_ms` | `5000` | Update check interval. |
 | `update.handoff_timeout_ms` | `10_000` | Zero-downtime hand-off timeout. |
 
@@ -632,8 +644,27 @@ Important behaviour:
 Important behaviour:
 
 - if `update.shared_key` is blank after overrides, sanitisation disables the update manager entirely
+- if the update manager is enabled but `update.shared_key` is not a usable trust key, it logs an error and does not start
+- the update manager stages the bytes it verified (not a fresh read of the bundle file) to `update_dir/tracey.next` with owner-only permissions and re-hashes that file before handing off
 - remote fetching requires both `ca_cert_path` and `client_identity_path`; otherwise the fetch step fails
 - the update manager records applied, staged, rejected, ignored, and failed outcomes to storage as `update_record`
+
+### Update trust key
+
+`update.shared_key` (or `TRACEY_UPDATE_SHARED_KEY`) is the only key that a core from outside the running process is verified with: a peer loader's core, a handoff request staged by the update manager, or a `tracey --supervisor` handoff. Tracey accepts it only if it:
+
+- is set and at least 32 bytes long, with at least eight distinct characters;
+- is not a value published in this repository: the old built-in default `tracey-dev-key-change-me`, a documentation example such as `rotate-this-key` or `replace-this-key`, or a test fixture. Values containing markers such as `change-me`, `rotate-this` or `replace-this` are refused too;
+- is not the same value as `discovery.shared_key` or `auth.token.static_token`.
+
+Generate one per estate, for example with `openssl rand -hex 32`, and keep it in an owner-only environment file. `tracey sign-update` refuses to sign with a key that fails these checks. Without a trust key:
+
+- `tracey-loader` still starts and runs its locally installed core, but refuses staged handoff requests;
+- `loader.peer_sync_enabled=true` makes `tracey-loader` refuse to start;
+- `tracey --supervisor` refuses handoff requests;
+- an enabled update manager does not start.
+
+The signature scheme is keyed BLAKE3, which is symmetric: every host that holds the trust key can also sign cores. Give the key only to hosts that must verify updates, and enable peer sync only where every such host is trusted to publish.
 
 ## Loader
 
@@ -642,6 +673,7 @@ These settings apply to the separate `tracey-loader` binary.
 | Field | Default | Notes |
 | --- | --- | --- |
 | `loader.enabled` | `true` | Enables loader mode. `tracey-loader` exits if this is false. |
+| `loader.peer_sync_enabled` | `false` | Pull newer cores from peer loaders and serve this node's core to them. Requires an update trust key; the loader refuses to start without one. Env: `TRACEY_LOADER_PEER_SYNC_ENABLED`. |
 | `loader.state_dir` | `loader` | Loader state root. |
 | `loader.discovery_bind_addr` | `0.0.0.0:47989` | UDP gossip bind address. |
 | `loader.discovery_broadcast_addr` | `255.255.255.255:47989` | UDP gossip broadcast address. |
@@ -660,8 +692,11 @@ These settings apply to the separate `tracey-loader` binary.
 Important behaviour:
 
 - the loader requires `update.shared_key` or `discovery.shared_key`; without one of them it refuses to start
-- artefact verification prefers `update.shared_key`; loader gossip prefers `discovery.shared_key` when present
+- the locally installed core is sealed on disk with `update.shared_key`, falling back to `discovery.shared_key`. The seal only detects tampering or corruption between restarts; it never admits code from elsewhere
+- peer-fetched cores and staged handoff requests are verified only with the update trust key, never with the discovery key
 - if the current core binary exists but metadata and signature do not, the loader generates them locally
+- with `loader.peer_sync_enabled=false` (the default) the loader does not pull peer cores, does not advertise its core as distributable, and answers `404` on the transfer bundle, metadata and signature routes
+- a verified core is written to the owner-only `loader/staging` directory from the verified bytes and hashed again immediately before it runs; unsigned handoff requests are refused
 - peer redistribution only occurs for production-channel cores outside the rollback probation window
 
 ## Stimuli / AER Bridge
@@ -698,6 +733,7 @@ The code supports both `TRACEY_*` and `NM_*` aliases for many settings. Coverage
 - `TRACEY_DISCOVERY_SHARED_KEY`
 - `TRACEY_UPDATE_SHARED_KEY`
 - `TRACEY_UPDATE_LOCAL_CHANNEL`
+- `TRACEY_LOADER_PEER_SYNC_ENABLED`
 - `TRACEY_LOADER_ROLLBACK_WINDOW_MS`
 
 ### Continuum autoscaler and assessment
@@ -844,6 +880,8 @@ The code supports both `TRACEY_*` and `NM_*` aliases for many settings. Coverage
 ### Auth and OIDC
 
 - `TRACEY_AUTH_MODE`
+- `TRACEY_AUTH_SESSION_URL` (alias `NM_TRACEY_AUTH_SESSION_URL`)
+- `TRACEY_AUTH_TOKEN` (alias `NM_TRACEY_AUTH_TOKEN`)
 - `TRACEY_OIDC_PROTECT_STATUS`
 - `TRACEY_OIDC_PROTECT_OTLP_HTTP`
 - `TRACEY_OIDC_PROTECT_OTLP_GRPC`

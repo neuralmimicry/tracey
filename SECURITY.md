@@ -20,10 +20,12 @@ Tracey currently relies on three different trust patterns.
 
 Important defaults:
 
-- `auth.mode` defaults to `off`
-- `protect_status` defaults to `true`, but has no effect while auth mode is off
+- `auth.mode` defaults to `off`; an unknown mode is a config load error rather than a silent "off"
+- `protect_status` defaults to `true`, but has no effect while auth mode is off. Setting it to `false` opens only the read-only status routes
 - `protect_otlp_http` defaults to `true`, but again only matters once auth mode is enabled
 - `protect_otlp_grpc` defaults to `false`
+
+Control routes (`/control/tracey_ban`, `/control/tracey_guard`) are gated separately and no `protect_*` flag opens them. With token or OIDC auth they always require `tracey:control`; with auth off they answer loopback callers only. Control handlers authorise the caller before parsing the request body.
 
 When auth is enabled, the gate no longer treats every authenticated token as equivalent. It resolves the shared `service_access.tracey` claim and enforces:
 
@@ -97,7 +99,8 @@ The repository validates and bounds several untrusted payloads:
 The update path requires:
 
 - metadata that includes version, OS, architecture, hash, and channel
-- a keyed BLAKE3 digest over `metadata || bundle`
+- a keyed BLAKE3 digest over `metadata || bundle`, made with the operator-provisioned update trust key (never the built-in placeholder, a documented example, a test fixture, or a reused discovery key or static token)
+- execution of exactly the verified bytes: they are written to an owner-only staging file and re-hashed immediately before the handoff, so swapping the source file after verification has no effect
 - an exact OS and architecture match
 - a channel match with the local policy channel
 
@@ -135,14 +138,15 @@ These are the most important code-backed caveats.
 
 `status.enabled` defaults to true, `status.listen_addr` defaults to `0.0.0.0:48000`, and `auth.mode` defaults to `off`.
 
-That means the following routes are open by default unless you add network controls or enable token or OIDC auth:
+That means the following read-only routes are open by default unless you add network controls or enable token or OIDC auth:
 
 - `/status`
 - `/health`
 - `/ready`
 - `/tracey_guard`
 - `/tracey_guard/deepdive`
-- `/control/tracey_guard`
+
+With auth off, `/control/tracey_ban` and `/control/tracey_guard` answer loopback callers only. Any local user on the host can still reach them, so enable token or OIDC auth on shared hosts.
 
 If that is unacceptable in your environment, move the bind address to loopback immediately or place the service behind a reverse proxy or service mesh with transport security and authentication.
 
@@ -180,7 +184,8 @@ The loader transfer server serves metadata, signature, and bundle bytes over HTT
 Security characteristics of the current design:
 
 - confidentiality is not provided by the transfer server itself
-- integrity is checked after download via the keyed digest
+- integrity is checked after download via the keyed digest, using the update trust key only
+- nothing is served or fetched unless `loader.peer_sync_enabled=true`, which is off by default and needs a provisioned trust key
 - only distributable production cores are exposed
 - development-channel nodes do not redistribute their core automatically
 
@@ -218,17 +223,20 @@ Why this matters:
 
 - discovery authenticity depends on it
 - loader gossip may also depend on it when a separate update key is not present
-- the repository warns on the development placeholder, but it does not stop you from using it
+- the repository warns on the development placeholder, but it does not stop you from using it for discovery
 
-### Update key
+### Update trust key
 
-`update.shared_key` protects:
+`update.shared_key` is the update trust key. It is the only key that protects:
 
-- local staged update verification
+- local staged update verification by the update manager
 - remote mTLS-fetched bundle verification
-- loader artefact verification when it uses the update key as the artefact key
+- staged handoff requests in the loader and in `tracey --supervisor`
+- loader peer synchronisation
 
-Treat this key as release-signing material within the current symmetric trust model.
+It has no default. Tracey refuses a value that is unset, shorter than 32 bytes, too repetitive, published anywhere in this repository (the old default `tracey-dev-key-change-me`, documentation examples, test fixtures), or equal to `discovery.shared_key` or `auth.token.static_token`. Without a usable key every one of the paths above is refused, and a loader configured for peer sync will not start.
+
+Treat this key as release-signing material within the current symmetric trust model: generate it with `openssl rand -hex 32`, keep it in an owner-only environment file, and place it only on hosts that must verify updates.
 
 ### Prometheus export signing key
 
@@ -272,6 +280,8 @@ Recommended hardening steps:
 3. review the allowlist settings so Tracey only accepts metrics it is expected to process
 
 ## Logging, Audit, and Evidence Value
+
+Secrets are kept out of logs: configuration structs that hold keys or tokens print through a redacting serialiser, so the startup configuration line, `Debug` output and panics show `<redacted>` for every `*_key`, `*token*`, `*secret*`, `*password*`, `*credential*` and `*bearer*` field and strip `user:password@` from URLs. Config parse errors mask quoted values. Keys that earlier releases logged at startup (`RUST_LOG=info` or lower) should be treated as exposed and rotated.
 
 The JSONL storage stream can support security operations and later audit review because it records:
 
@@ -319,7 +329,7 @@ Those are not accidental omissions in the documentation; they reflect the actual
 
 ## Recommended Hardening Checklist
 
-1. Set `discovery.shared_key` and `update.shared_key` to non-default secrets, or disable those subsystems.
+1. Set `discovery.shared_key` to a non-default secret, or disable discovery. Provision a separate random `update.shared_key` only where updates are verified, and keep `loader.peer_sync_enabled` off unless every key holder is trusted to publish cores.
 2. Move `status.listen_addr` to loopback or place the service behind a protected ingress path.
 3. Enable `auth.mode=token` or `auth.mode=oidc`, then verify the expected `service_access.tracey` grants before exposing status or OTLP routes.
 4. Disable the Prometheus exporter if you do not need pertinent-log aggregation or external probe traffic.

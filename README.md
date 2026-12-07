@@ -105,7 +105,7 @@ Separate durable loader binary intended for service deployments.
 - `cargo run --bin tracey-loader`
 - `cargo run --bin tracey-loader -- --version`
 
-The loader supervises a mutable Tracey core, verifies its own integrity manifest, serves distributable production cores to peers, and rolls back failed promotions during a probation window.
+The loader supervises a mutable Tracey core, verifies its own integrity manifest, and rolls back failed promotions during a probation window. With `loader.peer_sync_enabled=true` (off by default) it also exchanges production cores with peers; that requires an operator-provisioned update trust key (`update.shared_key`), and the loader refuses to start without one. Every core that comes from elsewhere is verified against that key over the exact bytes that run.
 
 ### `tracey --tui`
 
@@ -153,14 +153,15 @@ The main `tracey` binary also exposes a lightweight operator CLI that talks to t
 Operator CLI notes:
 
 - `--addr`, `TRACEY_STATUS_ADDR`, `status.public_addr`, and `status.listen_addr` are resolved in that order
-- `--token`, `TRACEY_STATUS_TOKEN`, and `TRACEY_AUTH_BEARER` all provide the bearer token for protected status/control routes
+- `--token`, `TRACEY_STATUS_TOKEN`, and `TRACEY_AUTH_BEARER` all provide the bearer token for protected status/control routes; without them the CLI sends the service's `auth.token.static_token`, but only to this node's own configured status address
+- control routes always need a `tracey:control` token when auth is on, even with `auth.protect_status=false`; with auth off they serve loopback callers only
 - loopback-like addresses without a scheme default to `http://`; non-local addresses default to `https://`
 - listener binds such as `0.0.0.0:48000` and `[::]:48000` are rewritten to loopback for local CLI use
 - `--json` prints the raw API payload for scripting or troubleshooting
 
 ## End-to-End Workflow Summary
 
-1. `Config::load()` assembles defaults, optional JSON from `TRACEY_CONFIG`, environment overrides, and a final sanitisation pass.
+1. `Config::try_load()` assembles defaults, optional JSON from `TRACEY_CONFIG`, environment overrides, and a final sanitisation pass. A config file that is set but unreadable or invalid stops startup instead of falling back to the defaults.
 2. `run_tracey()` wires shutdown, storage, inventory, channels, governance state, coordination, and optional subsystems.
 3. Producers publish `Event` values or inventory records.
 4. Swarm agents score events with online baselines and Type-n fuzzy refinement.
@@ -254,7 +255,7 @@ Important characteristics of the current implementation:
 
 A minimal hardened starting point usually needs to:
 
-1. rotate `discovery.shared_key` and `update.shared_key`, or disable those subsystems
+1. rotate `discovery.shared_key`, or disable discovery, and provision a separate random `update.shared_key` (the update trust key) only where updates are verified; loader peer sync stays off unless `loader.peer_sync_enabled=true`
 2. move `status.listen_addr` to loopback or place it behind a reverse proxy
 3. enable token or OIDC auth if the status or OTLP surfaces are reachable beyond a tightly controlled network
 4. decide whether synthetic sensors, TraceyGuard synthetic fallback, and Prometheus exporter probing are acceptable for the environment
@@ -328,8 +329,8 @@ The built-in update manager can:
 - verifies the loader binary against its local integrity manifest
 - seeds metadata and signature for an existing core if only the binary is present
 - announces current production-core metadata over UDP gossip
-- serves current production cores over HTTP to peers
-- fetches newer production cores from peers, verifies them locally, and hands over without stopping the service
+- when `loader.peer_sync_enabled=true`, serves current production cores over HTTP to peers
+- when `loader.peer_sync_enabled=true`, fetches newer production cores from peers, verifies them against the update trust key, and hands over without stopping the service
 - maintains a rollback probation window before redistributing a newly promoted core
 - restores the previous signed core automatically when a newly promoted core crashes during probation
 - records suspicious provider and artifact incidents in loader-threat state and exposes the current summary through `/loader/status`

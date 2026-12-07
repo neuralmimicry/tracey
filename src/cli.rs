@@ -467,19 +467,19 @@ async fn run_cli_command(command: ParsedCliCommand) -> Result<(), Box<dyn Error>
             Ok(())
         }
         ParsedCliCommand::Status(http) => {
-            let config = Config::load();
+            let config = Config::try_load()?;
             let response = request_json(&config, &http, "/status", None).await?;
             print_status_output(&response, http.json)?;
             Ok(())
         }
         ParsedCliCommand::TraceyBanStatus(http) => {
-            let config = Config::load();
+            let config = Config::try_load()?;
             let response = request_json(&config, &http, "/tracey_ban", None).await?;
             print_tracey_ban_status_output(&response, http.json)?;
             Ok(())
         }
         ParsedCliCommand::TraceyGuardStatus(http) => {
-            let config = Config::load();
+            let config = Config::try_load()?;
             let response = request_json(&config, &http, "/tracey_guard", None).await?;
             print_tracey_guard_status_output(&response, http.json)?;
             Ok(())
@@ -492,7 +492,7 @@ async fn run_cli_command(command: ParsedCliCommand) -> Result<(), Box<dyn Error>
             source,
             ban_time_ms,
         } => {
-            let config = Config::load();
+            let config = Config::try_load()?;
             let response = request_json(
                 &config,
                 &http,
@@ -517,7 +517,7 @@ async fn run_cli_command(command: ParsedCliCommand) -> Result<(), Box<dyn Error>
             reason,
             source,
         } => {
-            let config = Config::load();
+            let config = Config::try_load()?;
             let response = request_json(
                 &config,
                 &http,
@@ -535,7 +535,7 @@ async fn run_cli_command(command: ParsedCliCommand) -> Result<(), Box<dyn Error>
             Ok(())
         }
         ParsedCliCommand::TraceyBanRefreshBackend { http, jail } => {
-            let config = Config::load();
+            let config = Config::try_load()?;
             let response = request_json(
                 &config,
                 &http,
@@ -590,7 +590,7 @@ async fn run_cli_command(command: ParsedCliCommand) -> Result<(), Box<dyn Error>
             Ok(())
         }
         ParsedCliCommand::TraceyGuardEnable(http) => {
-            let config = Config::load();
+            let config = Config::try_load()?;
             let response = request_json(
                 &config,
                 &http,
@@ -602,7 +602,7 @@ async fn run_cli_command(command: ParsedCliCommand) -> Result<(), Box<dyn Error>
             Ok(())
         }
         ParsedCliCommand::TraceyGuardDisable(http) => {
-            let config = Config::load();
+            let config = Config::try_load()?;
             let response = request_json(
                 &config,
                 &http,
@@ -614,7 +614,7 @@ async fn run_cli_command(command: ParsedCliCommand) -> Result<(), Box<dyn Error>
             Ok(())
         }
         ParsedCliCommand::TraceyGuardDeepDive { http, enabled } => {
-            let config = Config::load();
+            let config = Config::try_load()?;
             let response = request_json(
                 &config,
                 &http,
@@ -626,7 +626,7 @@ async fn run_cli_command(command: ParsedCliCommand) -> Result<(), Box<dyn Error>
             Ok(())
         }
         ParsedCliCommand::TraceyGuardTmr { http, enabled } => {
-            let config = Config::load();
+            let config = Config::try_load()?;
             let response = request_json(
                 &config,
                 &http,
@@ -638,7 +638,7 @@ async fn run_cli_command(command: ParsedCliCommand) -> Result<(), Box<dyn Error>
             Ok(())
         }
         ParsedCliCommand::TraceyGuardSetOverhead { http, pct } => {
-            let config = Config::load();
+            let config = Config::try_load()?;
             let response = request_json(
                 &config,
                 &http,
@@ -650,7 +650,7 @@ async fn run_cli_command(command: ParsedCliCommand) -> Result<(), Box<dyn Error>
             Ok(())
         }
         ParsedCliCommand::TraceyGuardSetParallelism { http, count } => {
-            let config = Config::load();
+            let config = Config::try_load()?;
             let response = request_json(
                 &config,
                 &http,
@@ -662,7 +662,7 @@ async fn run_cli_command(command: ParsedCliCommand) -> Result<(), Box<dyn Error>
             Ok(())
         }
         ParsedCliCommand::TraceyGuardForceScan(http) => {
-            let config = Config::load();
+            let config = Config::try_load()?;
             let response = request_json(
                 &config,
                 &http,
@@ -694,13 +694,7 @@ async fn request_json(
     } else {
         client.get(url)
     };
-    if let Some(token) = http
-        .token
-        .clone()
-        .or_else(|| std::env::var("TRACEY_STATUS_TOKEN").ok())
-        .or_else(|| std::env::var("TRACEY_AUTH_BEARER").ok())
-        .filter(|value| !value.trim().is_empty())
-    {
+    if let Some(token) = cli_bearer_token(config, http) {
         request = request.bearer_auth(token);
     }
     let response = request.send().await?;
@@ -713,6 +707,38 @@ async fn request_json(
         );
     }
     Ok(serde_json::from_str::<Value>(&text)?)
+}
+
+/// Picks the bearer token for a CLI request.
+///
+/// Order: `--token`, `TRACEY_STATUS_TOKEN`, `TRACEY_AUTH_BEARER`, then the
+/// service's own `auth.token.static_token`. The static token is only sent to
+/// this node's configured status address, never to an `--addr` or
+/// `TRACEY_STATUS_ADDR` override, so it cannot leak to another host. Control
+/// routes always need a token when auth is on (TRACEY-NMSTT-G02).
+fn cli_bearer_token(config: &Config, http: &CliHttpOptions) -> Option<String> {
+    let explicit = http
+        .token
+        .clone()
+        .or_else(|| std::env::var("TRACEY_STATUS_TOKEN").ok())
+        .or_else(|| std::env::var("TRACEY_AUTH_BEARER").ok())
+        .filter(|value| !value.trim().is_empty());
+    if explicit.is_some() {
+        return explicit;
+    }
+    let addr_overridden = http.addr.is_some()
+        || std::env::var("TRACEY_STATUS_ADDR")
+            .map(|value| !value.trim().is_empty())
+            .unwrap_or(false);
+    if addr_overridden {
+        return None;
+    }
+    config
+        .auth
+        .token
+        .static_token
+        .clone()
+        .filter(|value| !value.trim().is_empty())
 }
 
 fn resolve_status_base(
