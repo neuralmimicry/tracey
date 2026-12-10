@@ -141,17 +141,18 @@ pub async fn spawn_discovery(
             _ = ticker.tick() => {
                 let enabled = governance_state.read().await.discovery_enabled;
                 if enabled {
-                    let role = coordinator_role.read().await.clone();
+                    let mut role = coordinator_role.read().await.clone();
                     let ban_advertisement = if let Some(intel) = &ban_intel {
                         Some(intel.build_advertisement(max_advertised_ips).await)
                     } else {
                         None
                     };
-                    let fault_advertisement = if let Some(intel) = &fault_intel {
+                    let mut fault_advertisement = if let Some(intel) = &fault_intel {
                         Some(intel.build_advertisement(max_advertised_faults).await)
                     } else {
                         None
                     };
+                    quantize_signed_floats(&mut role, fault_advertisement.as_mut());
                     let slurm_snapshot = slurm.snapshot().await;
                     let announcement_capabilities = if let Some(snapshot) = &slurm_snapshot {
                         capabilities.with_extra_tags(snapshot.capability_tags())
@@ -343,6 +344,46 @@ fn parse_discovery_targets(raw: &str) -> Vec<String> {
         out.push("255.255.255.255:47990".to_string());
     }
     out
+}
+
+/// Scale that keeps six decimal places on floats the signature covers.
+const SIGNED_FLOAT_DECIMALS: f64 = 1e6;
+
+/// Rounds a float that the announcement signature covers to six decimals.
+///
+/// The signature includes digests of the probe and fault advertisements, which
+/// a receiver recomputes by re-serialising the floats it parsed. serde_json
+/// without `float_roundtrip` (Tracey 0.2.0080 and earlier) parses about 15 %
+/// of 17-digit values one ULP off, so the digest differed, every peer dropped
+/// the whole announcement as a signature mismatch, and the sender vanished
+/// from all peer lists until its next Prometheus probe sample. A value with at
+/// most six decimals parses exactly with either parser.
+fn quantize_signed_float(value: f64) -> f64 {
+    if !value.is_finite() {
+        return value;
+    }
+    let scaled = (value * SIGNED_FLOAT_DECIMALS).round();
+    // Beyond 2^53 the scaled value is no longer an exact integer.
+    if scaled.abs() >= 9_007_199_254_740_992.0 {
+        return value;
+    }
+    scaled / SIGNED_FLOAT_DECIMALS
+}
+
+/// Quantises every float that the announcement signature covers.
+fn quantize_signed_floats(
+    role: &mut CoordinatorRole,
+    fault_advertisement: Option<&mut crate::tracey_guard::FaultAdvertisement>,
+) {
+    if let Some(probe) = role.prometheus_probe.as_mut() {
+        probe.bandwidth_mbps = quantize_signed_float(probe.bandwidth_mbps);
+    }
+    if let Some(advertisement) = fault_advertisement {
+        for entry in &mut advertisement.entries {
+            entry.risk = quantize_signed_float(entry.risk);
+            entry.confidence = quantize_signed_float(entry.confidence);
+        }
+    }
 }
 
 fn build_announcement(
@@ -1895,5 +1936,161 @@ mod tests {
         );
         assert_eq!(announcement.score, Some(9));
         assert!(valid_signature(&announcement, &key));
+    }
+
+    /// Parses a JSON number the way serde_json does without `float_roundtrip`
+    /// (Tracey 0.2.0080): the decimal significand is converted to f64 first
+    /// and then scaled by one power of ten, which rounds twice.
+    fn parse_like_lossy_serde_json(text: &str) -> f64 {
+        let (negative, rest) = match text.strip_prefix('-') {
+            Some(rest) => (true, rest),
+            None => (false, text),
+        };
+        let (mantissa, exp) = match rest.split_once(['e', 'E']) {
+            Some((mantissa, exp)) => (mantissa, exp.parse::<i32>().expect("exponent")),
+            None => (rest, 0),
+        };
+        let (int_part, frac_part) = mantissa.split_once('.').unwrap_or((mantissa, ""));
+        let digits = format!("{int_part}{frac_part}");
+        let significand: u64 = digits.parse().expect("significand fits in u64");
+        let exponent = exp - frac_part.len() as i32;
+        let pow = 10f64.powi(exponent.abs());
+        let value = if exponent < 0 {
+            significand as f64 / pow
+        } else {
+            significand as f64 * pow
+        };
+        if negative { -value } else { value }
+    }
+
+    fn probe_role(bandwidth_mbps: f64) -> CoordinatorRole {
+        let mut role = sized_role();
+        role.agent_id = "tracey-qc05".to_string();
+        role.is_coordinator = true;
+        role.prometheus_probe = Some(PrometheusProbe {
+            ready: true,
+            latency_ms: 2,
+            bandwidth_mbps,
+            sampled_at_ms: 1_796_897_984_213,
+        });
+        role
+    }
+
+    fn fault_with(risk: f64, confidence: f64) -> crate::tracey_guard::FaultAdvertisement {
+        crate::tracey_guard::FaultAdvertisement {
+            ts_ms: now_ms(),
+            epoch: 1,
+            entries: vec![crate::tracey_guard::FaultAdvertisementEntry {
+                key: "gpu-0:ecc:degraded".to_string(),
+                gpu_id: "gpu-0".to_string(),
+                probe_type: "ecc".to_string(),
+                state: "degraded".to_string(),
+                severity: "high".to_string(),
+                risk,
+                confidence,
+                count: 1,
+                first_seen_ms: now_ms(),
+                last_seen_ms: now_ms(),
+            }],
+        }
+    }
+
+    fn signed_round_trip(
+        role: &CoordinatorRole,
+        fault: Option<crate::tracey_guard::FaultAdvertisement>,
+        key: &[u8; 32],
+    ) -> bool {
+        let config = DiscoveryConfig::default();
+        let capabilities = Capabilities {
+            os: "linux".to_string(),
+            arch: "aarch64".to_string(),
+            cpu_cores: 46,
+            tags: vec!["room:lab".to_string()],
+        };
+        let announcement = build_announcement(
+            &role.agent_id,
+            "0.2.0080",
+            &config,
+            &capabilities,
+            key,
+            role,
+            Some("http://192.168.1.65:48000"),
+            None,
+            fault,
+            None,
+        );
+        let payload = serde_json::to_vec(&announcement).expect("announcement serialises");
+        let parsed: AgentAnnouncement =
+            serde_json::from_slice(&payload).expect("announcement parses");
+        valid_signature(&parsed, key)
+    }
+
+    /// A probe sample whose bandwidth needs 17 digits used to make every peer
+    /// reject the agent's announcements, hiding it from all peer lists until
+    /// the next sample (two minutes later, or longer on a run of bad samples).
+    #[test]
+    fn signature_survives_json_round_trip_of_unquantized_floats() {
+        let key = derive_key("float-round-trip-key");
+        // serde_json without float_roundtrip parses this as ...388.
+        let bad_bandwidth: f64 = 0.091_489_257_078_913_87;
+        assert_ne!(
+            parse_like_lossy_serde_json(&serde_json::to_string(&bad_bandwidth).unwrap()).to_bits(),
+            bad_bandwidth.to_bits(),
+            "the reference value must reproduce the lossy parse"
+        );
+        assert!(signed_round_trip(&probe_role(bad_bandwidth), None, &key));
+        assert!(signed_round_trip(
+            &probe_role(0.25),
+            Some(fault_with(0.945_186_930_934_260_9, 0.965_040_225_397_784_1)),
+            &key,
+        ));
+
+        // A peer that has not upgraded still sends raw probe samples.
+        let mut state: u64 = 0x9E37_79B9_7F4A_7C15;
+        for _ in 0..2_000 {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            let bandwidth = (state >> 11) as f64 / (1u64 << 53) as f64 * 0.3;
+            assert!(
+                signed_round_trip(&probe_role(bandwidth), None, &key),
+                "bandwidth {bandwidth:?} broke the announcement signature"
+            );
+        }
+    }
+
+    /// Senders quantise signed floats so that receivers still on the lossy
+    /// parser verify their announcements during a rolling upgrade.
+    #[test]
+    fn quantized_signed_floats_parse_exactly_with_the_lossy_parser() {
+        let mut state: u64 = 0x0123_4567_89AB_CDEF;
+        for _ in 0..20_000 {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            let unit = (state >> 11) as f64 / (1u64 << 53) as f64;
+            for raw in [unit, unit * 0.3, unit * 2_000.0, unit * 1e-5] {
+                let mut role = probe_role(raw);
+                let mut fault = fault_with(unit, 1.0 - unit);
+                quantize_signed_floats(&mut role, Some(&mut fault));
+                let pairs = [
+                    (raw, role.prometheus_probe.as_ref().unwrap().bandwidth_mbps),
+                    (unit, fault.entries[0].risk),
+                    (1.0 - unit, fault.entries[0].confidence),
+                ];
+                for (original, value) in pairs {
+                    let text = serde_json::to_string(&value).unwrap();
+                    assert_eq!(
+                        parse_like_lossy_serde_json(&text).to_bits(),
+                        value.to_bits(),
+                        "{original:?} quantised to {text} does not survive the lossy parser"
+                    );
+                    assert!((value - original).abs() <= 5e-7 + f64::EPSILON * original);
+                }
+            }
+        }
+        assert!(quantize_signed_float(f64::NAN).is_nan());
+        assert_eq!(quantize_signed_float(f64::INFINITY), f64::INFINITY);
+        assert_eq!(quantize_signed_float(1e300), 1e300);
     }
 }
