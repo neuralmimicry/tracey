@@ -6,7 +6,9 @@ edition = "2024"
 [dependencies]
 tokio = { version = "1.36", features = ["full"] }
 serde = { version = "1.0", features = ["derive"] }
-serde_json = "1.0"
+# float_roundtrip: gossip signatures cover digests of re-serialised probe and
+# fault floats, so receivers must parse every f64 back to the exact bits.
+serde_json = { version = "1.0", features = ["float_roundtrip"] }
 serde_yaml = "0.9"
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["fmt", "env-filter"] }
