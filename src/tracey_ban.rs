@@ -1169,10 +1169,12 @@ fn merge_filter_catalog_into_jail(
     let definition = built_in_filter_catalog(filter_catalog)
         .ok_or_else(|| format!("unknown filter catalog {}", filter_catalog))?;
 
-    extend_unique(
-        &mut resolved.log_paths,
-        definition.log_paths.iter().map(PathBuf::from),
-    );
+    if resolved.inherit_catalog_log_paths {
+        extend_unique(
+            &mut resolved.log_paths,
+            definition.log_paths.iter().map(PathBuf::from),
+        );
+    }
     extend_unique(
         &mut resolved.journal_matches,
         definition
@@ -5274,6 +5276,38 @@ mod tests {
                 .iter()
                 .any(|value| value.contains("Failed password"))
         );
+    }
+
+    #[test]
+    fn catalog_jail_can_keep_only_its_own_log_paths() {
+        let own = PathBuf::from("/var/log/nginx/access.log");
+        let jail = TraceyBanJailConfig {
+            name: "web-file-scan-probe".to_string(),
+            filter_catalog: Some("web-file-scan-probe".to_string()),
+            log_paths: vec![own.clone()],
+            inherit_catalog_log_paths: false,
+            ..TraceyBanJailConfig::default()
+        };
+        let resolved = merge_filter_catalog_into_jail(&jail).expect("catalog resolved");
+        assert_eq!(resolved.log_paths, vec![own.clone()]);
+        // The rest of the catalog still applies.
+        assert!(!resolved.fail_regex.is_empty());
+        assert!(!resolved.ports.is_empty());
+
+        let inherited = merge_filter_catalog_into_jail(&TraceyBanJailConfig {
+            inherit_catalog_log_paths: true,
+            ..jail
+        })
+        .expect("catalog resolved");
+        assert_eq!(inherited.log_paths.first(), Some(&own));
+        assert!(inherited.log_paths.len() > 1);
+    }
+
+    #[test]
+    fn jail_config_without_the_flag_inherits_catalog_log_paths() {
+        let jail: TraceyBanJailConfig =
+            serde_json::from_str(r#"{"name": "j", "filter_catalog": "sshd"}"#).expect("parse");
+        assert!(jail.inherit_catalog_log_paths);
     }
 
     #[test]
