@@ -4,6 +4,7 @@
 //! memory/persisted mode for standalone components such as the loader.
 
 use crate::bus::EventBus;
+use crate::coordination::VerifiedPeerIps;
 use crate::event::{Event, EventKind, Severity, now_ms};
 use crate::storage::Storage;
 use crate::update;
@@ -30,6 +31,9 @@ static PROBE_EVENT_COUNTER: AtomicU64 = AtomicU64::new(90_000);
 #[derive(Clone)]
 pub struct ProbeWatchHandle {
     inner: Option<Arc<ProbeWatchInner>>,
+    /// Discovery peers whose calls to known routes are fleet traffic, not
+    /// scans.
+    verified_peers: Option<VerifiedPeerIps>,
 }
 
 struct ProbeWatchInner {
@@ -58,6 +62,8 @@ struct SourceWindow {
 struct RequestSample {
     ts_ms: u64,
     path: String,
+    /// A known, non-control route: what peers call in normal operation.
+    routine: bool,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
@@ -185,11 +191,28 @@ impl ProbeWatchHandle {
                 snapshot_path,
                 state: tokio::sync::RwLock::new(ProbeWatchState::default()),
             })),
+            verified_peers: None,
         }
     }
 
     pub fn disabled() -> Self {
-        Self { inner: None }
+        Self {
+            inner: None,
+            verified_peers: None,
+        }
+    }
+
+    /// Stops counting calls from verified discovery peers to known,
+    /// non-control routes towards burst and route-sweep alerts.
+    ///
+    /// Peers poll `/status` and push `/prometheus/ingest` every few seconds,
+    /// which otherwise reads as a burst scan. Path scans, unauthorised
+    /// control probes, suspicious user agents and calls to unknown routes
+    /// still raise alerts for peers. Peers are matched on the socket address
+    /// only, never on a forwarded-for header.
+    pub fn with_verified_peers(mut self, peers: VerifiedPeerIps) -> Self {
+        self.verified_peers = Some(peers);
+        self
     }
 
     pub async fn observe_http(&self, observation: ProbeObservation<'_>) {
@@ -204,6 +227,13 @@ impl ProbeWatchHandle {
             .map(|ip| ip.to_string())
             .unwrap_or_else(|| "unknown".to_string());
         let loopback = source_ip.map(|ip| ip.is_loopback()).unwrap_or(false);
+        let verified_peer = observation.remote_addr.is_some_and(|remote| {
+            self.verified_peers
+                .as_ref()
+                .is_some_and(|peers| peers.contains(remote.ip(), ts_ms))
+        });
+        let routine = observation.known_route && !observation.control_route;
+        let peer_routine = verified_peer && routine;
         let cooperative = observation
             .headers
             .get("x-neuralmimicry-redteam")
@@ -235,14 +265,21 @@ impl ProbeWatchHandle {
             source_window.requests.push_back(RequestSample {
                 ts_ms,
                 path: observation.path.to_string(),
+                routine,
             });
-            let request_count = source_window.requests.len();
+            // A verified peer's routine calls are fleet traffic: they do not
+            // count towards its burst or sweep totals.
+            let counted = |sample: &&RequestSample| !(verified_peer && sample.routine);
+            let request_count = source_window.requests.iter().filter(counted).count();
             let unique_paths = source_window
                 .requests
                 .iter()
+                .filter(counted)
                 .map(|sample| sample.path.as_str())
                 .collect::<HashSet<_>>()
                 .len();
+            let sweep = !peer_routine && unique_paths >= SWEEP_THRESHOLD;
+            let burst = !peer_routine && request_count >= BURST_THRESHOLD;
 
             let classification =
                 if observation.control_route && observation.authorized == Some(false) {
@@ -263,7 +300,7 @@ impl ProbeWatchHandle {
                         0.84,
                         format!("unexpected path probe for {}", observation.path),
                     ))
-                } else if unique_paths >= SWEEP_THRESHOLD && (!loopback || cooperative) {
+                } else if sweep && (!loopback || cooperative) {
                     Some((
                         ProbeAlertClassification::RouteSweep,
                         Severity::High,
@@ -273,7 +310,7 @@ impl ProbeWatchHandle {
                             unique_paths, WINDOW_MS
                         ),
                     ))
-                } else if request_count >= BURST_THRESHOLD && (!loopback || cooperative) {
+                } else if burst && (!loopback || cooperative) {
                     Some((
                         ProbeAlertClassification::BurstScan,
                         Severity::Medium,
@@ -739,6 +776,218 @@ mod tests {
             handle
                 .snapshot_path
                 .ends_with(Path::new("loader-test").join(LOADER_PROBE_WATCH_SNAPSHOT))
+        );
+    }
+
+    const PEER: &str = "192.168.1.61";
+    const PEER_TTL_MS: u64 = 8_000;
+
+    fn peers_seen_at(seen_ms: u64) -> VerifiedPeerIps {
+        let peers = VerifiedPeerIps::new(PEER_TTL_MS);
+        peers.replace_all([(PEER.parse().unwrap(), seen_ms)]);
+        peers
+    }
+
+    fn status_watch(peers: &VerifiedPeerIps) -> ProbeWatchHandle {
+        ProbeWatchHandle::memory_only("status").with_verified_peers(peers.clone())
+    }
+
+    struct Request<'a> {
+        source: &'a str,
+        method: &'a str,
+        path: &'a str,
+        status_code: StatusCode,
+        known_route: bool,
+        control_route: bool,
+        authorized: Option<bool>,
+        user_agent: Option<&'a str>,
+    }
+
+    impl<'a> Request<'a> {
+        /// A peer-style `GET /status` poll, as reqwest sends it (no user agent).
+        fn status_poll(source: &'a str) -> Self {
+            Self {
+                source,
+                method: "GET",
+                path: "/status",
+                status_code: StatusCode::OK,
+                known_route: true,
+                control_route: false,
+                authorized: Some(true),
+                user_agent: None,
+            }
+        }
+    }
+
+    async fn send(handle: &ProbeWatchHandle, request: Request<'_>) {
+        let mut headers = HeaderMap::new();
+        if let Some(user_agent) = request.user_agent {
+            headers.insert("user-agent", user_agent.parse().unwrap());
+        }
+        handle
+            .observe_http(ProbeObservation {
+                remote_addr: Some(format!("{}:53100", request.source).parse().unwrap()),
+                method: request.method,
+                path: request.path,
+                status_code: request.status_code,
+                headers: &headers,
+                known_route: request.known_route,
+                control_route: request.control_route,
+                authorized: request.authorized,
+            })
+            .await;
+    }
+
+    async fn alert_kinds(handle: &ProbeWatchHandle) -> Vec<ProbeAlertClassification> {
+        handle
+            .surface_snapshot()
+            .await
+            .expect("snapshot should exist")
+            .recent_alerts
+            .iter()
+            .map(|alert| alert.classification)
+            .collect()
+    }
+
+    #[tokio::test]
+    async fn verified_peer_burst_on_known_routes_is_not_an_alert() {
+        let peers = peers_seen_at(now_ms());
+        let handle = status_watch(&peers);
+        // Status polls and Prometheus pushes well past the burst threshold,
+        // over more known routes than the sweep threshold.
+        for path in ["/status", "/prometheus/ingest", "/metrics", "/tracey_ban"] {
+            for _ in 0..BURST_THRESHOLD {
+                send(
+                    &handle,
+                    Request {
+                        path,
+                        ..Request::status_poll(PEER)
+                    },
+                )
+                .await;
+            }
+        }
+        assert_eq!(alert_kinds(&handle).await, Vec::new());
+    }
+
+    #[tokio::test]
+    async fn non_peer_burst_on_status_is_an_alert() {
+        let peers = peers_seen_at(now_ms());
+        let handle = status_watch(&peers);
+        for _ in 0..BURST_THRESHOLD {
+            send(&handle, Request::status_poll("192.168.1.99")).await;
+        }
+        assert_eq!(
+            alert_kinds(&handle).await,
+            vec![ProbeAlertClassification::BurstScan]
+        );
+    }
+
+    #[tokio::test]
+    async fn verified_peer_still_alerts_on_scans_control_probes_and_user_agents() {
+        let peers = peers_seen_at(now_ms());
+        let handle = status_watch(&peers);
+        send(
+            &handle,
+            Request {
+                path: "/.env",
+                status_code: StatusCode::NOT_FOUND,
+                known_route: false,
+                authorized: None,
+                ..Request::status_poll(PEER)
+            },
+        )
+        .await;
+        send(
+            &handle,
+            Request {
+                method: "POST",
+                path: "/control/tracey_ban",
+                status_code: StatusCode::UNAUTHORIZED,
+                control_route: true,
+                authorized: Some(false),
+                ..Request::status_poll(PEER)
+            },
+        )
+        .await;
+        send(
+            &handle,
+            Request {
+                user_agent: Some("sqlmap/1.8"),
+                ..Request::status_poll(PEER)
+            },
+        )
+        .await;
+        // Calls to unknown routes still count towards a burst.
+        for _ in 0..BURST_THRESHOLD {
+            send(
+                &handle,
+                Request {
+                    path: "/missing",
+                    status_code: StatusCode::NOT_FOUND,
+                    known_route: false,
+                    authorized: None,
+                    ..Request::status_poll(PEER)
+                },
+            )
+            .await;
+        }
+
+        let kinds = alert_kinds(&handle).await;
+        for expected in [
+            ProbeAlertClassification::PathScan,
+            ProbeAlertClassification::UnauthorizedControlProbe,
+            ProbeAlertClassification::SuspiciousUserAgent,
+            ProbeAlertClassification::BurstScan,
+        ] {
+            assert!(
+                kinds.contains(&expected),
+                "{expected:?} missing from {kinds:?}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn peer_burst_alerts_again_after_presence_expiry() {
+        let peers = peers_seen_at(now_ms());
+        let handle = status_watch(&peers);
+        for _ in 0..BURST_THRESHOLD {
+            send(&handle, Request::status_poll(PEER)).await;
+        }
+        assert_eq!(alert_kinds(&handle).await, Vec::new());
+
+        // No presence within the TTL: the address is no longer a peer.
+        peers.replace_all([(PEER.parse().unwrap(), now_ms() - PEER_TTL_MS - 1)]);
+        send(&handle, Request::status_poll(PEER)).await;
+        assert_eq!(
+            alert_kinds(&handle).await,
+            vec![ProbeAlertClassification::BurstScan]
+        );
+    }
+
+    #[tokio::test]
+    async fn forwarded_for_header_does_not_make_a_peer() {
+        let peers = peers_seen_at(now_ms());
+        let handle = status_watch(&peers);
+        let mut headers = HeaderMap::new();
+        headers.insert("x-forwarded-for", PEER.parse().unwrap());
+        for _ in 0..BURST_THRESHOLD {
+            handle
+                .observe_http(ProbeObservation {
+                    remote_addr: None,
+                    method: "GET",
+                    path: "/status",
+                    status_code: StatusCode::OK,
+                    headers: &headers,
+                    known_route: true,
+                    control_route: false,
+                    authorized: Some(true),
+                })
+                .await;
+        }
+        assert_eq!(
+            alert_kinds(&handle).await,
+            vec![ProbeAlertClassification::BurstScan]
         );
     }
 }
