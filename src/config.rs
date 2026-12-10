@@ -580,6 +580,10 @@ pub struct TraceyBanJailConfig {
     pub filter_catalog: Option<String>,
     pub action_catalog: Option<String>,
     pub log_paths: Vec<PathBuf>,
+    /// With a `filter_catalog`, also watch the catalog's built-in log paths.
+    /// Set false when `log_paths` already lists the sources this host has, so
+    /// catalog paths the host lacks are neither watched nor warned about.
+    pub inherit_catalog_log_paths: bool,
     pub journal_matches: Vec<String>,
     pub filter_files: Vec<PathBuf>,
     pub fail_regex: Vec<String>,
@@ -621,6 +625,7 @@ impl Default for TraceyBanJailConfig {
             filter_catalog: None,
             action_catalog: Some("auto".to_string()),
             log_paths: Vec::new(),
+            inherit_catalog_log_paths: true,
             journal_matches: Vec::new(),
             filter_files: Vec::new(),
             fail_regex: Vec::new(),
