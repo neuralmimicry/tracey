@@ -35,9 +35,14 @@ concurrency:
   cancel-in-progress: false
 
 jobs:
+  # Architecture-neutral jobs (version, verify, tag, release) run on any
+  # self-hosted Linux runner: sm00's X64 organisation runner or the ARM64
+  # repository runner qc01-tracey. Only the linux-amd64/arm64 packages are
+  # pinned to an architecture. Pinning everything to X64 left Tracey CI
+  # queued for days behind aarnn_rust on sm00 (Dec 2026).
   version:
     name: Version metadata
-    runs-on: [self-hosted, Linux, X64]
+    runs-on: [self-hosted, Linux]
     outputs:
       release_version: ${{ steps.version.outputs.release_version }}
       build_version: ${{ steps.version.outputs.build_version }}
@@ -76,8 +81,8 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - arch: amd64
-            runs_on: '["self-hosted","Linux","X64"]'
+          - arch: self-hosted
+            runs_on: '["self-hosted","Linux"]'
     steps:
       - name: Check out repository
         uses: actions/checkout@v7
@@ -163,7 +168,7 @@ jobs:
         ) ||
         (github.event_name == 'workflow_dispatch' && inputs.publish_release)
       }}
-    runs-on: [self-hosted, Linux, X64]
+    runs-on: [self-hosted, Linux]
     permissions:
       contents: write
     outputs:
@@ -448,7 +453,7 @@ jobs:
         ) ||
         (github.event_name == 'workflow_dispatch' && inputs.publish_release)
       }}
-    runs-on: [self-hosted, Linux, X64]
+    runs-on: [self-hosted, Linux]
     permissions:
       contents: write
     steps:
