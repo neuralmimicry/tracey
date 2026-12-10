@@ -263,8 +263,10 @@ pub async fn run_tracey(args: Vec<String>) -> Result<(), Box<dyn std::error::Err
         continuum_telemetry.clone(),
         shutdown_listener.clone(),
     );
+    // Peers poll /status and push /prometheus/ingest on the status surface.
     let status_probe_watch =
-        probe_watch::ProbeWatchHandle::enabled("status", bus.clone(), storage.clone());
+        probe_watch::ProbeWatchHandle::enabled("status", bus.clone(), storage.clone())
+            .with_verified_peers(coordination.verified_peer_ips());
     let telemetry_http_probe_watch =
         probe_watch::ProbeWatchHandle::enabled("telemetry_http", bus.clone(), storage.clone());
     let telemetry_grpc_probe_watch =
