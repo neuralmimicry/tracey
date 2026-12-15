@@ -260,7 +260,9 @@ fn detect_local_agent_attach(
     auth_token: Option<&str>,
 ) -> Option<LocalAgentAttach> {
     let current_pid = std::process::id();
-    let mut system = System::new();
+    // sysinfo 0.40: System::new() fails on unsupported platforms; without a
+    // process list there is no local agent to attach to.
+    let mut system = System::new().ok()?;
     system.refresh_processes_specifics(
         ProcessesToUpdate::All,
         true,
