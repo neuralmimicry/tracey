@@ -1797,7 +1797,15 @@ async fn collect_services(max: usize, timeout_ms: u64) -> Vec<ServiceRecord> {
 }
 
 fn collect_processes(max: usize) -> Vec<ProcessRecord> {
-    let mut system = System::new();
+    // sysinfo 0.40: System::new() fails on unsupported platforms; report no
+    // processes rather than failing the whole assessment.
+    let mut system = match System::new() {
+        Ok(system) => system,
+        Err(err) => {
+            tracing::warn!(error = %err, "continuum assessment: process list unavailable");
+            return Vec::new();
+        }
+    };
     system.refresh_processes_specifics(
         ProcessesToUpdate::All,
         true,

@@ -147,7 +147,17 @@ pub fn spawn_continuum_autoscaler(
         let mut interval = tokio::time::interval(Duration::from_millis(config.poll_interval_ms));
         interval.set_missed_tick_behavior(MissedTickBehavior::Skip);
         let mut recruited_hosts = HashSet::new();
-        let mut system = sysinfo::System::new();
+        // sysinfo 0.40 can refuse to build a System (unsupported platform or
+        // unreadable /proc). Without one, local CPU and memory pressure read
+        // as 0 %, the same as an unknown total, and the other signals still
+        // drive the autoscaler.
+        let mut system = match sysinfo::System::new() {
+            Ok(system) => Some(system),
+            Err(err) => {
+                tracing::warn!(error = %err, "continuum autoscaler: local CPU/memory metrics unavailable");
+                None
+            }
+        };
 
         loop {
             tokio::select! {
@@ -157,13 +167,20 @@ pub fn spawn_continuum_autoscaler(
                 _ = interval.tick() => {}
             }
 
-            system.refresh_cpu_usage();
-            system.refresh_memory();
-            let local_cpu_usage_pct = system.global_cpu_usage();
-            let local_memory_usage_pct = if system.total_memory() > 0 {
-                100.0 * (1.0 - (system.available_memory() as f32 / system.total_memory() as f32))
-            } else {
-                0.0
+            let (local_cpu_usage_pct, local_memory_usage_pct) = match system.as_mut() {
+                Some(system) => {
+                    system.refresh_cpu_usage();
+                    system.refresh_memory();
+                    let memory_pct = if system.total_memory() > 0 {
+                        100.0
+                            * (1.0
+                                - (system.available_memory() as f32 / system.total_memory() as f32))
+                    } else {
+                        0.0
+                    };
+                    (system.global_cpu_usage(), memory_pct)
+                }
+                None => (0.0, 0.0),
             };
 
             let role = coordination_role.read().await.clone();
