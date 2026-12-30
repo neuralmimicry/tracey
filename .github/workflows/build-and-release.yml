@@ -40,10 +40,10 @@ concurrency:
 
 jobs:
   # Architecture-neutral jobs (version, verify, tag, release) run on any
-  # self-hosted Linux runner: sm00's X64 organisation runner or the ARM64
-  # repository runner qc01-tracey. Only the linux-amd64/arm64 packages are
+  # self-hosted Linux runner: the organisation's X64 runner or this
+  # repository's ARM64 runner. Only the linux-amd64/arm64 packages are
   # pinned to an architecture. Pinning everything to X64 left Tracey CI
-  # queued for days behind aarnn_rust on sm00 (Dec 2026).
+  # queued for days behind other repositories (Dec 2026).
   version:
     name: Version metadata
     runs-on: [self-hosted, Linux]

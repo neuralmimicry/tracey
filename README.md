@@ -372,7 +372,7 @@ Current behaviour:
 - pushes to other branches start no run of their own; a new push to a pull request replaces that pull request's older run
 - manual `workflow_dispatch` runs can package any selected ref, and publish only when `publish_release` is enabled
 - release packaging reuses `scripts/package-release.sh` and emits per-platform archives plus checksum files for Linux, Windows, and iOS across `amd64` and `arm64`
-- version, verification, tagging and release jobs run on any self-hosted Linux runner (sm00 `X64` or qc01 `ARM64`); Linux packages run on the matching `X64` and `ARM64` runners
+- version, verification, tagging and release jobs run on any self-hosted Linux runner (`X64` or `ARM64`); Linux packages run on the matching `X64` and `ARM64` runners
 - Linux release jobs also produce `.deb` packages for `amd64` and `arm64`
 - iOS artifacts are target binaries packaged from macOS build hosts, not signed App Store bundles
 
