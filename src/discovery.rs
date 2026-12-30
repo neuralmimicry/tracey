@@ -1438,13 +1438,13 @@ mod tests {
     #[test]
     fn parse_discovery_targets_supports_multi_target_strings() {
         let targets = parse_discovery_targets(
-            "192.168.1.255:47990, 81.130.134.82:47990;tracey.edge.example:47990",
+            "192.0.2.255:47990, 198.51.100.10:47990;tracey.edge.example:47990",
         );
         assert_eq!(
             targets,
             vec![
-                "192.168.1.255:47990".to_string(),
-                "81.130.134.82:47990".to_string(),
+                "192.0.2.255:47990".to_string(),
+                "198.51.100.10:47990".to_string(),
                 "tracey.edge.example:47990".to_string()
             ]
         );
@@ -1965,7 +1965,7 @@ mod tests {
 
     fn probe_role(bandwidth_mbps: f64) -> CoordinatorRole {
         let mut role = sized_role();
-        role.agent_id = "tracey-qc05".to_string();
+        role.agent_id = "tracey-cpu-f".to_string();
         role.is_coordinator = true;
         role.prometheus_probe = Some(PrometheusProbe {
             ready: true,
@@ -2014,7 +2014,7 @@ mod tests {
             &capabilities,
             key,
             role,
-            Some("http://192.168.1.65:48000"),
+            Some("http://192.0.2.65:48000"),
             None,
             fault,
             None,

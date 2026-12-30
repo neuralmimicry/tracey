@@ -4880,7 +4880,7 @@ mod tests {
     fn location_map_shows_blocked_ip_location_hypotheses() {
         let mut status = test_status("cortex-1000");
         status.blocked_ip_locations.push(BlockedIpLocationSnapshot {
-            ip: "185.136.52.240".to_string(),
+            ip: "203.0.113.40".to_string(),
             source: "local+remote".to_string(),
             ban_count: 6,
             confidence: 0.73,
@@ -4906,7 +4906,7 @@ mod tests {
             .join("\n");
 
         assert!(text.contains("blocked ip location hypotheses"));
-        assert!(text.contains("185.136.52.240"));
+        assert!(text.contains("203.0.113.40"));
         assert!(text.contains("phys=internet-host"));
         assert!(text.contains("probe=cached"));
     }

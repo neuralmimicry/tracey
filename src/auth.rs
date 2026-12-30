@@ -1142,7 +1142,7 @@ mod tests {
     async fn token_validator_uses_central_session_endpoint() {
         let (base_url, handle) = spawn_session_server(
             axum::http::StatusCode::OK,
-            json!({"authenticated": true, "user": "pbisaacs"}),
+            json!({"authenticated": true, "user": "example-user"}),
         )
         .await;
         let validator = TokenValidator::new(TokenAuthConfig {
@@ -1161,7 +1161,7 @@ mod tests {
         let identity = resolve_identity(
             &json!({
                 "authenticated": true,
-                "user": "pbisaacs",
+                "user": "example-user",
                 "role": "user",
                 "groups": ["user"]
             }),
@@ -1200,7 +1200,7 @@ mod tests {
             axum::http::StatusCode::OK,
             json!({
                 "authenticated": true,
-                "user": "pbisaacs",
+                "user": "example-user",
                 "role": "user",
                 "groups": ["user"],
                 "service_access": {

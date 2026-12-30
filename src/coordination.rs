@@ -477,7 +477,7 @@ fn presence_peer_ips(record: &PresenceRecord) -> Vec<IpAddr> {
 }
 
 /// Parses the IP literal from `ip`, `ip:port`, `[v6]:port` or a URL such as
-/// `http://192.168.1.65:48000`. Host names and unspecified, loopback,
+/// `http://192.0.2.65:48000`. Host names and unspecified, loopback,
 /// multicast or broadcast addresses give `None`.
 fn peer_ip_from_addr(raw: &str) -> Option<IpAddr> {
     let raw = raw.trim();
@@ -885,59 +885,59 @@ mod tests {
         let peers = coordination.verified_peer_ips();
         coordination
             .record_presence(mk_presence(
-                "qc01",
-                Some("http://192.168.1.61:48000"),
-                "192.168.1.61:47990",
+                "cpu-b",
+                Some("http://192.0.2.61:48000"),
+                "192.0.2.61:47990",
             ))
             .await;
         // No signed IP literal: the datagram source stands in.
         coordination
-            .record_presence(mk_presence("cortex", None, "192.168.1.70:47990"))
+            .record_presence(mk_presence("cortex", None, "192.0.2.70:47990"))
             .await;
         // The signed address and the datagram source differ, as when a
         // captured announcement is replayed from another host.
         coordination
             .record_presence(mk_presence(
-                "qc02",
-                Some("http://192.168.1.62:48000"),
-                "192.168.1.99:47990",
+                "cpu-c",
+                Some("http://192.0.2.62:48000"),
+                "192.0.2.99:47990",
             ))
             .await;
 
         let now = now_ms();
-        assert!(peers.contains(ip("192.168.1.61"), now));
-        assert!(peers.contains(ip("::ffff:192.168.1.61"), now));
-        assert!(peers.contains(ip("192.168.1.70"), now));
-        assert!(peers.contains(ip("192.168.1.62"), now));
-        assert!(!peers.contains(ip("192.168.1.99"), now));
-        assert!(!peers.contains(ip("192.168.1.65"), now));
+        assert!(peers.contains(ip("192.0.2.61"), now));
+        assert!(peers.contains(ip("::ffff:192.0.2.61"), now));
+        assert!(peers.contains(ip("192.0.2.70"), now));
+        assert!(peers.contains(ip("192.0.2.62"), now));
+        assert!(!peers.contains(ip("192.0.2.99"), now));
+        assert!(!peers.contains(ip("192.0.2.65"), now));
 
         // A presence older than the TTL stops vouching for its address.
         coordination
             .presence
             .write()
             .await
-            .get_mut("qc01")
+            .get_mut("cpu-b")
             .unwrap()
             .last_seen_ms = now - ttl - 1;
         coordination.evaluate().await;
         let now = now_ms();
-        assert!(!peers.contains(ip("192.168.1.61"), now));
-        assert!(peers.contains(ip("192.168.1.62"), now));
+        assert!(!peers.contains(ip("192.0.2.61"), now));
+        assert!(peers.contains(ip("192.0.2.62"), now));
         // Entries also lapse on their own when no election prunes the cache.
-        assert!(!peers.contains(ip("192.168.1.62"), now + ttl + 1));
+        assert!(!peers.contains(ip("192.0.2.62"), now + ttl + 1));
     }
 
     #[test]
     fn peer_ip_from_addr_accepts_routable_ip_literals_only() {
-        let qc05 = Some(ip("192.168.1.65"));
-        assert_eq!(peer_ip_from_addr("http://192.168.1.65:48000"), qc05);
-        assert_eq!(peer_ip_from_addr("https://192.168.1.65:48000/status"), qc05);
-        assert_eq!(peer_ip_from_addr("192.168.1.65:47990"), qc05);
-        assert_eq!(peer_ip_from_addr(" 192.168.1.65 "), qc05);
-        assert_eq!(peer_ip_from_addr("[::ffff:192.168.1.65]:47990"), qc05);
+        let peer = Some(ip("192.0.2.65"));
+        assert_eq!(peer_ip_from_addr("http://192.0.2.65:48000"), peer);
+        assert_eq!(peer_ip_from_addr("https://192.0.2.65:48000/status"), peer);
+        assert_eq!(peer_ip_from_addr("192.0.2.65:47990"), peer);
+        assert_eq!(peer_ip_from_addr(" 192.0.2.65 "), peer);
+        assert_eq!(peer_ip_from_addr("[::ffff:192.0.2.65]:47990"), peer);
         assert_eq!(peer_ip_from_addr("[fd00::65]:48000"), Some(ip("fd00::65")));
-        assert_eq!(peer_ip_from_addr("tracey-qc05:48000"), None);
+        assert_eq!(peer_ip_from_addr("tracey-cpu-f:48000"), None);
         assert_eq!(peer_ip_from_addr("http://0.0.0.0:48000"), None);
         assert_eq!(peer_ip_from_addr("127.0.0.1:48000"), None);
         assert_eq!(peer_ip_from_addr("255.255.255.255:47990"), None);

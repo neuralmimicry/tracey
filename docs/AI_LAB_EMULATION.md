@@ -52,7 +52,7 @@ cargo run --bin tracey -- --tui --status http://127.0.0.1:48000
 4. Start Continuum if you want web monitoring:
 
 ```bash
-cd /home/pbisaacs/Developer/neuralmimicry/nmc/nmc_server
+cd ~/neuralmimicry/nmc/nmc_server
 ./build/nmc_server --port 8080
 ```
 
@@ -63,7 +63,7 @@ Run the seeded credential and synthetic data staging scenario from `red_team`.
 Dry-run mode is the default and records the full evidence bundle without executing even the synthetic adapter side effect. Use `--scenario-only` for deterministic headless evidence generation. Use `--tui` when an operator wants the local ratatui activity display.
 
 ```bash
-cd /home/pbisaacs/Developer/neuralmimicry/red_team
+cd ~/neuralmimicry/red_team
 TRACEY_AI_LAB_TOKEN=demo-lab-token \
 cargo run -- --scenario-only \
   --scenario scenarios/seeded_credential_data_staging.yaml \

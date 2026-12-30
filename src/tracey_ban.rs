@@ -5002,7 +5002,7 @@ mod tests {
 
     #[test]
     fn sanitize_sensitive_log_line_redacts_raw_cookie_values() {
-        let line = r#"185.136.52.240 - - [05/Jun/2026 09:05:30] "GET /api/session HTTP/1.1" 403 512 Cookie: "sessionid=raw-token-123; csrftoken=another-secret""#;
+        let line = r#"203.0.113.40 - - [05/Jun/2026 09:05:30] "GET /api/session HTTP/1.1" 403 512 Cookie: "sessionid=raw-token-123; csrftoken=another-secret""#;
         let sanitized = sanitize_sensitive_log_line(line);
         assert!(!sanitized.contains("raw-token-123"));
         assert!(!sanitized.contains("another-secret"));
@@ -5012,7 +5012,7 @@ mod tests {
 
     #[test]
     fn cookie_fingerprint_hashes_raw_cookie_material() {
-        let line = r#"185.136.52.240 - - [05/Jun/2026 09:05:30] "GET /api/session HTTP/1.1" 401 512 Cookie: "sessionid=raw-token-123; csrftoken=another-secret""#;
+        let line = r#"203.0.113.40 - - [05/Jun/2026 09:05:30] "GET /api/session HTTP/1.1" 401 512 Cookie: "sessionid=raw-token-123; csrftoken=another-secret""#;
         let fp = extract_cookie_fingerprint(line).expect("cookie fingerprint");
         assert!(fp.starts_with("b3:"));
         assert!(!fp.contains("raw-token-123"));
@@ -5021,7 +5021,7 @@ mod tests {
 
     #[test]
     fn parse_api_access_observation_reads_cookie_fp_field() {
-        let line = r#"185.136.52.240 - - [05/Jun/2026 09:05:30] "GET /api/session HTTP/1.1" 401 512 cookie_fp="B3:ABCDEF0123456789ABCDEF01""#;
+        let line = r#"203.0.113.40 - - [05/Jun/2026 09:05:30] "GET /api/session HTTP/1.1" 401 512 cookie_fp="B3:ABCDEF0123456789ABCDEF01""#;
         let parsed = parse_api_access_observation(line).expect("parsed");
         assert_eq!(parsed.path.as_deref(), Some("/api/session"));
         assert_eq!(parsed.status, Some(401));
@@ -5046,13 +5046,13 @@ mod tests {
         for idx in 0..6u32 {
             let cookie_fp = format!("b3:{:024x}", idx + 1);
             let line = format!(
-                r#"185.136.52.240 - - [05/Jun/2026 09:05:3{}] "GET /api/session HTTP/1.1" 403 512 cookie_fp="{}""#,
+                r#"203.0.113.40 - - [05/Jun/2026 09:05:3{}] "GET /api/session HTTP/1.1" 403 512 cookie_fp="{}""#,
                 idx % 10,
                 cookie_fp
             );
             let detection = Detection {
                 jail: "web-api-rate-abuse".to_string(),
-                ip: "185.136.52.240".to_string(),
+                ip: "203.0.113.40".to_string(),
                 ts_ms: 1_000 + idx as u64,
                 source: "unit".to_string(),
                 reason: "log_regex_match".to_string(),
@@ -5422,10 +5422,10 @@ mod tests {
         let resolved = merge_filter_catalog_into_jail(&jail).expect("catalog resolved");
         assert_eq!(resolved.ports, vec![80, 443, 5001]);
         let fail = compile_regexes(&resolved.fail_regex, "failregex", &resolved.name);
-        let line = r#"178.17.53.215 - - [12/May/2026 09:37:55] "GET /vendor/phpunit/phpunit/src/Util/PHP/eval-stdin.php HTTP/1.1" 302 -"#;
+        let line = r#"203.0.113.15 - - [12/May/2026 09:37:55] "GET /vendor/phpunit/phpunit/src/Util/PHP/eval-stdin.php HTTP/1.1" 302 -"#;
         assert_eq!(
             match_line_with_regexes(line, &fail, &[], None).as_deref(),
-            Some("178.17.53.215")
+            Some("203.0.113.15")
         );
     }
 
@@ -5438,15 +5438,15 @@ mod tests {
         };
         let resolved = merge_filter_catalog_into_jail(&jail).expect("catalog resolved");
         let fail = compile_regexes(&resolved.fail_regex, "failregex", &resolved.name);
-        let php_ini_line = r#"178.17.53.215 - - [12/May/2026 09:37:55] "POST /hello.world?%ADd+allow_url_include%3d1+%ADd+auto_prepend_file%3dphp://input HTTP/1.1" 302 -"#;
-        let thinkphp_line = r#"178.17.53.215 - - [12/May/2026 09:38:04] "GET /index.php?s=/index/\\think\\app/invokefunction&function=call_user_func_array&vars[0]=md5&vars[1][]=Hello HTTP/1.1" 302 -"#;
+        let php_ini_line = r#"203.0.113.15 - - [12/May/2026 09:37:55] "POST /hello.world?%ADd+allow_url_include%3d1+%ADd+auto_prepend_file%3dphp://input HTTP/1.1" 302 -"#;
+        let thinkphp_line = r#"203.0.113.15 - - [12/May/2026 09:38:04] "GET /index.php?s=/index/\\think\\app/invokefunction&function=call_user_func_array&vars[0]=md5&vars[1][]=Hello HTTP/1.1" 302 -"#;
         assert_eq!(
             match_line_with_regexes(php_ini_line, &fail, &[], None).as_deref(),
-            Some("178.17.53.215")
+            Some("203.0.113.15")
         );
         assert_eq!(
             match_line_with_regexes(thinkphp_line, &fail, &[], None).as_deref(),
-            Some("178.17.53.215")
+            Some("203.0.113.15")
         );
     }
 
@@ -5459,10 +5459,10 @@ mod tests {
         };
         let resolved = merge_filter_catalog_into_jail(&jail).expect("catalog resolved");
         let fail = compile_regexes(&resolved.fail_regex, "failregex", &resolved.name);
-        let line = r#"2026-05-12T09:37:55.000000000Z stdout F 178.17.53.215 - - [12/May/2026 09:37:55] "GET /vendor/phpunit/phpunit/src/Util/PHP/eval-stdin.php HTTP/1.1" 302 -"#;
+        let line = r#"2026-05-12T09:37:55.000000000Z stdout F 203.0.113.15 - - [12/May/2026 09:37:55] "GET /vendor/phpunit/phpunit/src/Util/PHP/eval-stdin.php HTTP/1.1" 302 -"#;
         assert_eq!(
             match_line_with_regexes(line, &fail, &[], None).as_deref(),
-            Some("178.17.53.215")
+            Some("203.0.113.15")
         );
     }
 
@@ -5475,7 +5475,7 @@ mod tests {
         };
         let resolved = merge_filter_catalog_into_jail(&jail).expect("catalog resolved");
         let fail = compile_regexes(&resolved.fail_regex, "failregex", &resolved.name);
-        let line = r#"81.130.134.82 - - [12/May/2026 09:37:58] "GET /auth/external-login?rd=https://prometheus.neuralmimicry.ai/-/ready HTTP/1.1" 302 -"#;
+        let line = r#"198.51.100.10 - - [12/May/2026 09:37:58] "GET /auth/external-login?rd=https://prometheus.neuralmimicry.ai/-/ready HTTP/1.1" 302 -"#;
         assert_eq!(match_line_with_regexes(line, &fail, &[], None), None);
     }
 
@@ -5488,10 +5488,10 @@ mod tests {
         };
         let resolved = merge_filter_catalog_into_jail(&jail).expect("catalog resolved");
         let fail = compile_regexes(&resolved.fail_regex, "failregex", &resolved.name);
-        let line = r#"185.136.52.240 - - [05/Jun/2026 09:05:30] "GET /api/session HTTP/1.1" 200 -"#;
+        let line = r#"203.0.113.40 - - [05/Jun/2026 09:05:30] "GET /api/session HTTP/1.1" 200 -"#;
         assert_eq!(
             match_line_with_regexes(line, &fail, &[], None).as_deref(),
-            Some("185.136.52.240")
+            Some("203.0.113.40")
         );
     }
 
@@ -5519,16 +5519,16 @@ mod tests {
         let resolved = merge_filter_catalog_into_jail(&jail).expect("catalog resolved");
         let fail = compile_regexes(&resolved.fail_regex, "failregex", &resolved.name);
         let env_line =
-            r#"195.178.110.31 - - [05/Jun/2026 08:26:34] "GET /.env.production HTTP/1.1" 302 -"#;
+            r#"203.0.113.31 - - [05/Jun/2026 08:26:34] "GET /.env.production HTTP/1.1" 302 -"#;
         let dotfile_line =
-            r#"195.178.110.31 - - [05/Jun/2026 08:27:53] "GET /.npmrc HTTP/1.1" 302 -"#;
+            r#"203.0.113.31 - - [05/Jun/2026 08:27:53] "GET /.npmrc HTTP/1.1" 302 -"#;
         assert_eq!(
             match_line_with_regexes(env_line, &fail, &[], None).as_deref(),
-            Some("195.178.110.31")
+            Some("203.0.113.31")
         );
         assert_eq!(
             match_line_with_regexes(dotfile_line, &fail, &[], None).as_deref(),
-            Some("195.178.110.31")
+            Some("203.0.113.31")
         );
     }
 
@@ -5542,24 +5542,24 @@ mod tests {
         let resolved = merge_filter_catalog_into_jail(&jail).expect("catalog resolved");
         let fail = compile_regexes(&resolved.fail_regex, "failregex", &resolved.name);
         let git_config_line =
-            r#"45.148.10.62 - - [05/Jun/2026 08:58:03] "GET /.git/config HTTP/1.1" 302 -"#;
+            r#"203.0.113.62 - - [05/Jun/2026 08:58:03] "GET /.git/config HTTP/1.1" 302 -"#;
         let wp_config_line =
-            r#"45.148.10.62 - - [05/Jun/2026 08:58:03] "GET /wp-config.php.old HTTP/1.1" 302 -"#;
+            r#"203.0.113.62 - - [05/Jun/2026 08:58:03] "GET /wp-config.php.old HTTP/1.1" 302 -"#;
         assert_eq!(
             match_line_with_regexes(git_config_line, &fail, &[], None).as_deref(),
-            Some("45.148.10.62")
+            Some("203.0.113.62")
         );
         assert_eq!(
             match_line_with_regexes(wp_config_line, &fail, &[], None).as_deref(),
-            Some("45.148.10.62")
+            Some("203.0.113.62")
         );
     }
 
     #[test]
     fn external_source_detection_distinguishes_private_and_public_ips() {
-        assert!(is_external_source_ip("185.136.52.240"));
+        assert!(is_external_source_ip("203.0.113.40"));
         assert!(!is_external_source_ip("10.42.1.6"));
-        assert!(!is_external_source_ip("192.168.1.70"));
+        assert!(!is_external_source_ip("192.168.0.1")); // check-internal-hosts: allow
         assert!(!is_external_source_ip("127.0.0.1"));
     }
 
@@ -5572,10 +5572,10 @@ mod tests {
         };
         let resolved = merge_filter_catalog_into_jail(&jail).expect("catalog resolved");
         let fail = compile_regexes(&resolved.fail_regex, "failregex", &resolved.name);
-        let line = "195.178.110.31 - - [05/Jun/2026 08:27:53] \"\u{1b}[32mGET /.git-credentials HTTP/1.1\u{1b}[0m\" 302 -";
+        let line = "203.0.113.31 - - [05/Jun/2026 08:27:53] \"\u{1b}[32mGET /.git-credentials HTTP/1.1\u{1b}[0m\" 302 -";
         assert_eq!(
             match_line_with_regexes(line, &fail, &[], None).as_deref(),
-            Some("195.178.110.31")
+            Some("203.0.113.31")
         );
     }
 
@@ -5839,7 +5839,7 @@ mod tests {
         let source_hub = BanIntelHub::new(60_000);
         source_hub
             .update_local_probe_observation(BanProbeAdvertisementEntry {
-                ip: "185.136.52.240".to_string(),
+                ip: "203.0.113.40".to_string(),
                 sampled_at_ms: now_ms(),
                 mode: "distributed_minimal_tcp_connect".to_string(),
                 open_ports: vec![80, 443],
@@ -5853,7 +5853,7 @@ mod tests {
         sink_hub.ingest_remote("peer-a", advertisement).await;
         let remote_probe_entries = sink_hub.remote_probe_entries(8).await;
         assert_eq!(remote_probe_entries.len(), 1);
-        assert_eq!(remote_probe_entries[0].ip, "185.136.52.240");
+        assert_eq!(remote_probe_entries[0].ip, "203.0.113.40");
         assert_eq!(remote_probe_entries[0].open_ports, vec![80, 443]);
     }
 
