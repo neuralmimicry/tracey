@@ -365,11 +365,11 @@ GitHub Actions automation lives in `.github/workflows/build-and-release.yml`.
 
 Current behaviour:
 
-- every pull request and branch push runs the canonical verification path via `scripts/preflight.sh --ci` on Linux `amd64` and `arm64`
+- every pull request and every push to `main` runs the canonical verification path via `scripts/preflight.sh --ci` on Linux `amd64` and `arm64`
 - successful default-branch packaging creates an immutable annotated version tag for the pushed commit
 - generated tags use the same git-aware build version reported by `tracey --version`, for example `v0.2.0042`
 - default-branch pushes package artifacts first, then create or update the GitHub release for the resulting tag
-- non-default branch pushes verify only, avoiding release-tag collisions across divergent branch histories
+- pushes to other branches start no run of their own; a new push to a pull request replaces that pull request's older run
 - manual `workflow_dispatch` runs can package any selected ref, and publish only when `publish_release` is enabled
 - release packaging reuses `scripts/package-release.sh` and emits per-platform archives plus checksum files for Linux, Windows, and iOS across `amd64` and `arm64`
 - version, verification, tagging and release jobs run on any self-hosted Linux runner (sm00 `X64` or qc01 `ARM64`); Linux packages run on the matching `X64` and `ARM64` runners

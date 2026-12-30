@@ -4,8 +4,10 @@ name: Build, Version, and Release
 "on":
   pull_request:
   push:
+    # Other branches are checked by their pull request. Only main is packaged
+    # and released.
     branches:
-      - "**"
+      - main
   workflow_dispatch:
     inputs:
       publish_release:
@@ -31,8 +33,10 @@ env:
   RUST_BACKTRACE: "1"
 
 concurrency:
+  # A new push to a pull request replaces its older run. A main run is never
+  # cancelled once it has started.
   group: build-version-release-${{ github.ref }}
-  cancel-in-progress: false
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
   # Architecture-neutral jobs (version, verify, tag, release) run on any
