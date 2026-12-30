@@ -71,6 +71,16 @@ SCRIPT_DIR=$(CDPATH='' cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)
 REPO_ROOT=$(CDPATH='' cd -- "$SCRIPT_DIR/.." && pwd)
 
 cd "$REPO_ROOT"
+if command -v python3 >/dev/null 2>&1; then
+  printf 'checking tracked files for internal hosts, private addresses and home paths\n'
+  run python3 scripts/qa/check_internal_hosts.py --self-test
+  run python3 scripts/qa/check_internal_hosts.py --tree
+elif [[ "$MODE" == "ci" ]]; then
+  die "python3 is required for --ci checks"
+else
+  printf 'warning: python3 not found; skipping the internal-host check\n' >&2
+fi
+
 printf 'checking rustfmt formatting\n'
 run cargo fmt --all --check
 
