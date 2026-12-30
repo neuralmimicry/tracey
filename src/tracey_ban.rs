@@ -974,7 +974,6 @@ fn built_in_filter_catalog(name: &str) -> Option<FilterCatalogDefinition> {
         "/app/job_data/logs/refiner_web.log",
         "/srv/continuum/refiner-job-data/logs/refiner_web.log",
         "/var/lib/continuum/refiner-job-data/logs/refiner_web.log",
-        "/home/continuum-shared-storage/refiner-job-data/logs/refiner_web.log",
         "/var/log/refiner/refiner_web.log",
         "/var/log/containers/*.log",
         "/var/log/pods/*/*/*.log",
