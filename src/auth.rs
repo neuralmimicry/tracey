@@ -940,6 +940,8 @@ impl OidcValidator {
 
         let mut validation = Validation::new(alg);
         validation.validate_exp = true;
+        // The library ignores `nbf` unless asked. The leeway covers clock differences.
+        validation.validate_nbf = true;
         validation.leeway = self.cfg.leeway_sec as u64;
         validation.set_issuer(&[self.cfg.issuer.trim()]);
         validation.set_audience(&self.cfg.expected_audiences());
@@ -1082,7 +1084,7 @@ fn is_supported_alg(alg: Algorithm) -> bool {
 mod tests {
     use super::*;
     use axum::{Json, Router, routing::get};
-    use jsonwebtoken::{EncodingKey, Header, encode, jwk::Jwk};
+    use jsonwebtoken::{EncodingKey, Header, encode, get_current_timestamp, jwk::Jwk};
     use serde_json::json;
 
     #[test]
@@ -1123,15 +1125,22 @@ mod tests {
 
     const ISSUER: &str = "https://issuer.example.com";
 
-    /// A P-256 key made from fixed bytes, in PKCS #8 form.
-    fn signing_key() -> EncodingKey {
+    /// A P-256 key made from one repeated byte, in PKCS #8 form.
+    fn signing_key(byte: u8) -> EncodingKey {
         let mut der = vec![
             0x30, 0x41, 0x02, 0x01, 0x00, 0x30, 0x13, 0x06, 0x07, 0x2a, 0x86, 0x48, 0xce, 0x3d,
             0x02, 0x01, 0x06, 0x08, 0x2a, 0x86, 0x48, 0xce, 0x3d, 0x03, 0x01, 0x07, 0x04, 0x27,
             0x30, 0x25, 0x02, 0x01, 0x01, 0x04, 0x20,
         ];
-        der.extend([7u8; 32]);
+        der.extend([byte; 32]);
         EncodingKey::from_ec_der(&der)
+    }
+
+    /// The issuer's public key.
+    fn public_key() -> Jwk {
+        let mut jwk = Jwk::from_encoding_key(&signing_key(7), Algorithm::ES256).unwrap();
+        jwk.common.key_id = Some("k1".to_string());
+        jwk
     }
 
     /// A validator that already holds the issuer's public key.
@@ -1142,12 +1151,12 @@ mod tests {
             ..Default::default()
         };
         change(&mut cfg);
-        let mut jwk = Jwk::from_encoding_key(&signing_key(), Algorithm::ES256).unwrap();
-        jwk.common.key_id = Some("k1".to_string());
         let validator = OidcValidator::new(cfg);
         {
             let mut cache = validator.cache.write().await;
-            cache.jwks = Some(JwkSet { keys: vec![jwk] });
+            cache.jwks = Some(JwkSet {
+                keys: vec![public_key()],
+            });
             cache.jwks_expires_at = Instant::now() + Duration::from_secs(600);
         }
         validator
@@ -1157,16 +1166,17 @@ mod tests {
 
     /// A signed token with good claims, after `change`.
     fn oidc_token(change: fn(&mut Claims)) -> String {
-        let now = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .unwrap()
-            .as_secs();
-        let good = json!({"sub": "alice", "iss": ISSUER, "aud": "tracey", "exp": now + 600});
+        signed_token(Algorithm::ES256, &signing_key(7), change)
+    }
+
+    fn signed_token(alg: Algorithm, key: &EncodingKey, change: fn(&mut Claims)) -> String {
+        let exp = get_current_timestamp() + 600;
+        let good = json!({"sub": "alice", "iss": ISSUER, "aud": "tracey", "exp": exp});
         let mut claims = good.as_object().unwrap().clone();
         change(&mut claims);
-        let mut header = Header::new(Algorithm::ES256);
+        let mut header = Header::new(alg);
         header.kid = Some("k1".to_string());
-        encode(&header, &claims, &signing_key()).unwrap()
+        encode(&header, &claims, key).unwrap()
     }
 
     fn set(claims: &mut Claims, name: &str, value: Value) {
@@ -1202,6 +1212,57 @@ mod tests {
             let result = validator.validate(&oidc_token(change)).await;
             assert!(matches!(result, Err(OidcError::InvalidToken)), "{name}");
         }
+    }
+
+    #[tokio::test]
+    async fn oidc_refuses_a_token_before_its_start_time() {
+        fn starts_in(claims: &mut Claims, seconds: u64) {
+            set(claims, "nbf", json!(get_current_timestamp() + seconds));
+        }
+        let cases: [(&str, bool, fn(&mut Claims)); 6] = [
+            ("nbf is zero", true, |c| set(c, "nbf", json!(0))),
+            ("nbf is now", true, |c| starts_in(c, 0)),
+            ("nbf within the leeway", true, |c| starts_in(c, 50)),
+            ("nbf beyond the leeway", false, |c| starts_in(c, 120)),
+            ("nbf is no number", false, |c| set(c, "nbf", json!("later"))),
+            ("nbf is null", false, |c| set(c, "nbf", Value::Null)),
+        ];
+        let validator = oidc_validator(|_| {}).await;
+        for (name, accepted, change) in cases {
+            let result = validator.validate(&oidc_token(change)).await;
+            assert_eq!(result.is_ok(), accepted, "{name}");
+        }
+
+        let strict = oidc_validator(|cfg| cfg.leeway_sec = 0).await;
+        let token = oidc_token(|c| starts_in(c, 50));
+        assert!(strict.validate(&token).await.is_err());
+    }
+
+    #[tokio::test]
+    async fn oidc_accepts_only_a_signature_by_the_issuers_key() {
+        let validator = oidc_validator(|_| {}).await;
+        let good = oidc_token(|_| {});
+        assert!(validator.validate(&good).await.is_ok());
+
+        let other_key = signed_token(Algorithm::ES256, &signing_key(8), |_| {});
+        let result = validator.validate(&other_key).await;
+        assert!(matches!(result, Err(OidcError::InvalidToken)));
+
+        // {"alg":"none","kid":"k1"}, without a signature and with the good one
+        let (rest, signature) = good.rsplit_once('.').unwrap();
+        let claims = rest.split_once('.').unwrap().1;
+        for signature in ["", signature] {
+            let unsigned = format!("eyJhbGciOiJub25lIiwia2lkIjoiazEifQ.{claims}.{signature}");
+            let result = validator.validate(&unsigned).await;
+            assert!(matches!(result, Err(OidcError::InvalidToken)));
+        }
+
+        // The public key is no shared secret.
+        let public = DecodingKey::from_jwk(&public_key()).unwrap();
+        let secret = EncodingKey::from_secret(public.try_get_as_bytes().unwrap()).unwrap();
+        let shared = signed_token(Algorithm::HS256, &secret, |_| {});
+        let result = validator.validate(&shared).await;
+        assert!(matches!(result, Err(OidcError::UnsupportedAlg)));
     }
 
     #[tokio::test]
