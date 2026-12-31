@@ -612,8 +612,11 @@ The `tracey` CLI sends `--token`, `TRACEY_STATUS_TOKEN` or `TRACEY_AUTH_BEARER` 
 
 Important behaviour:
 
-- `auth.mode=oidc` is not enough on its own; the OIDC validator also requires either `issuer` or `jwks_url`
-- without that supporting OIDC configuration, the validator is unavailable even if the mode string says `oidc`
+- `auth.mode=oidc` is not enough on its own; the OIDC validator also needs `issuer`, and `audiences` or `client_id`
+- every token must carry `iss`, `aud` and `exp`. `iss` must equal `issuer`, and `aud` must contain one of `audiences`, or `client_id` when `audiences` is empty
+- a token with a start time (`nbf`) is refused before that time. `leeway_sec` (60 seconds by default, at most 300) applies to `nbf` and `exp`, so that small clock differences between hosts lock nobody out
+- `jwks_url` only says where the keys are; without it they are found through the issuer
+- without `issuer` or an audience, the validator is unavailable and protected routes answer `503` to every token. Tracey logs an error at start that names the missing setting
 
 ## Update Manager
 

@@ -2435,9 +2435,39 @@ pub struct OidcAuthConfig {
 }
 
 impl OidcAuthConfig {
+    /// A token can only be checked when its expected issuer and audience are known.
     pub fn enabled(&self) -> bool {
-        !self.issuer.trim().is_empty()
-            || self.jwks_url.as_deref().map(str::trim).unwrap_or("").len() > 0
+        self.missing_settings().is_empty()
+    }
+
+    /// The settings that `auth.mode=oidc` still needs, with their variables.
+    pub fn missing_settings(&self) -> Vec<&'static str> {
+        let mut missing = Vec::new();
+        if self.issuer.trim().is_empty() {
+            missing.push("auth.oidc.issuer (TRACEY_OIDC_ISSUER)");
+        }
+        if self.expected_audiences().is_empty() {
+            missing.push(
+                "auth.oidc.audiences (TRACEY_OIDC_AUDIENCES) or auth.oidc.client_id (TRACEY_OIDC_CLIENT_ID)",
+            );
+        }
+        missing
+    }
+
+    /// The configured audiences, or the client id when there are none.
+    pub fn expected_audiences(&self) -> Vec<String> {
+        let listed = self.audiences.iter().map(|value| value.trim());
+        let mut audiences: Vec<String> = listed
+            .filter(|value| !value.is_empty())
+            .map(str::to_string)
+            .collect();
+        if audiences.is_empty() {
+            let client_id = self.client_id.as_deref().map(str::trim).unwrap_or("");
+            if !client_id.is_empty() {
+                audiences.push(client_id.to_string());
+            }
+        }
+        audiences
     }
 }
 
@@ -2596,14 +2626,23 @@ mod tests {
     }
 
     #[test]
-    fn oidc_config_enabled_when_issuer_or_jwks_present() {
-        let mut cfg = OidcAuthConfig::default();
+    fn oidc_config_needs_an_issuer_and_an_audience() {
+        let mut cfg = OidcAuthConfig {
+            jwks_url: Some("https://issuer.example.com/jwks.json".to_string()),
+            ..Default::default()
+        };
         assert!(!cfg.enabled());
         cfg.issuer = "https://issuer.example.com".to_string();
+        cfg.client_id = Some("  ".to_string());
+        cfg.audiences = vec![" ".to_string()];
+        assert!(!cfg.enabled());
+        cfg.client_id = Some("tracey".to_string());
         assert!(cfg.enabled());
-        cfg.issuer.clear();
-        cfg.jwks_url = Some("https://issuer.example.com/jwks.json".to_string());
-        assert!(cfg.enabled());
+        assert_eq!(cfg.expected_audiences(), ["tracey"]);
+        cfg.audiences = vec!["status".to_string()];
+        assert_eq!(cfg.expected_audiences(), ["status"]);
+        cfg.issuer = " ".to_string();
+        assert!(!cfg.enabled());
     }
 
     #[test]

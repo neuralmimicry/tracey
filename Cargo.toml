@@ -22,7 +22,8 @@ prost = "0.14"
 opentelemetry-proto = { version = "0.31", features = ["gen-tonic", "metrics"] }
 axum = "0.7"
 bytes = "1.6"
-jsonwebtoken = "9.3"
+# rust_crypto adds no C code. The other choice, aws_lc_rs, builds a second C library next to ring.
+jsonwebtoken = { version = "12", features = ["rust_crypto"] }
 libc = "0.2"
 libloading = "0.8"
 regex = "1.11"

@@ -432,6 +432,12 @@ impl AuthSystem {
         } else {
             None
         };
+        if mode == AuthMode::Oidc && oidc_validator.is_none() {
+            tracing::error!(
+                "auth.mode is oidc, but no token can be accepted. Missing: {}",
+                cfg.oidc.missing_settings().join("; ")
+            );
+        }
         Self {
             mode,
             token_validator,
@@ -934,19 +940,12 @@ impl OidcValidator {
 
         let mut validation = Validation::new(alg);
         validation.validate_exp = true;
+        // The library ignores `nbf` unless asked. The leeway covers clock differences.
+        validation.validate_nbf = true;
         validation.leeway = self.cfg.leeway_sec as u64;
-        if !self.cfg.issuer.is_empty() {
-            validation.set_issuer(&[self.cfg.issuer.clone()]);
-        }
-        let mut audiences = self.cfg.audiences.clone();
-        if audiences.is_empty() {
-            if let Some(client_id) = self.cfg.client_id.as_ref() {
-                audiences.push(client_id.clone());
-            }
-        }
-        if !audiences.is_empty() {
-            validation.set_audience(&audiences);
-        }
+        validation.set_issuer(&[self.cfg.issuer.trim()]);
+        validation.set_audience(&self.cfg.expected_audiences());
+        validation.set_required_spec_claims(&["exp", "iss", "aud"]);
 
         let data = decode::<Value>(token, &decoding_key, &validation)
             .map_err(|_| OidcError::InvalidToken)?;
@@ -1085,6 +1084,7 @@ fn is_supported_alg(alg: Algorithm) -> bool {
 mod tests {
     use super::*;
     use axum::{Json, Router, routing::get};
+    use jsonwebtoken::{EncodingKey, Header, encode, get_current_timestamp, jwk::Jwk};
     use serde_json::json;
 
     #[test]
@@ -1121,6 +1121,225 @@ mod tests {
         assert!(is_supported_alg(Algorithm::RS256));
         assert!(is_supported_alg(Algorithm::EdDSA));
         assert!(!is_supported_alg(Algorithm::HS256));
+    }
+
+    const ISSUER: &str = "https://issuer.example.com";
+
+    /// A P-256 key made from one repeated byte, in PKCS #8 form.
+    fn signing_key(byte: u8) -> EncodingKey {
+        let mut der = vec![
+            0x30, 0x41, 0x02, 0x01, 0x00, 0x30, 0x13, 0x06, 0x07, 0x2a, 0x86, 0x48, 0xce, 0x3d,
+            0x02, 0x01, 0x06, 0x08, 0x2a, 0x86, 0x48, 0xce, 0x3d, 0x03, 0x01, 0x07, 0x04, 0x27,
+            0x30, 0x25, 0x02, 0x01, 0x01, 0x04, 0x20,
+        ];
+        der.extend([byte; 32]);
+        EncodingKey::from_ec_der(&der)
+    }
+
+    /// The issuer's public key.
+    fn public_key() -> Jwk {
+        let mut jwk = Jwk::from_encoding_key(&signing_key(7), Algorithm::ES256).unwrap();
+        jwk.common.key_id = Some("k1".to_string());
+        jwk
+    }
+
+    /// A validator that already holds the issuer's public key.
+    async fn oidc_validator(change: fn(&mut OidcAuthConfig)) -> OidcValidator {
+        let mut cfg = OidcAuthConfig {
+            issuer: ISSUER.to_string(),
+            client_id: Some("tracey".to_string()),
+            ..Default::default()
+        };
+        change(&mut cfg);
+        let validator = OidcValidator::new(cfg);
+        {
+            let mut cache = validator.cache.write().await;
+            cache.jwks = Some(JwkSet {
+                keys: vec![public_key()],
+            });
+            cache.jwks_expires_at = Instant::now() + Duration::from_secs(600);
+        }
+        validator
+    }
+
+    type Claims = serde_json::Map<String, Value>;
+
+    /// A signed token with good claims, after `change`.
+    fn oidc_token(change: fn(&mut Claims)) -> String {
+        signed_token(Algorithm::ES256, &signing_key(7), change)
+    }
+
+    fn signed_token(alg: Algorithm, key: &EncodingKey, change: fn(&mut Claims)) -> String {
+        let exp = get_current_timestamp() + 600;
+        let good = json!({"sub": "alice", "iss": ISSUER, "aud": "tracey", "exp": exp});
+        let mut claims = good.as_object().unwrap().clone();
+        change(&mut claims);
+        let mut header = Header::new(alg);
+        header.kid = Some("k1".to_string());
+        encode(&header, &claims, key).unwrap()
+    }
+
+    fn set(claims: &mut Claims, name: &str, value: Value) {
+        claims.insert(name.to_string(), value);
+    }
+
+    #[tokio::test]
+    async fn oidc_accepts_a_token_from_the_issuer_for_this_audience() {
+        let validator = oidc_validator(|_| {}).await;
+        assert!(validator.validate(&oidc_token(|_| {})).await.is_ok());
+        let listed = oidc_token(|c| set(c, "aud", json!(["other", "tracey"])));
+        assert!(validator.validate(&listed).await.is_ok());
+    }
+
+    #[tokio::test]
+    async fn oidc_requires_issuer_audience_and_expiry() {
+        let cases: [(&str, fn(&mut Claims)); 10] = [
+            ("no iss", |c| drop(c.remove("iss"))),
+            ("other iss", |c| {
+                set(c, "iss", json!("https://other.example.com"))
+            }),
+            ("iss is no text", |c| set(c, "iss", json!(1))),
+            ("no aud", |c| drop(c.remove("aud"))),
+            ("other aud", |c| set(c, "aud", json!("other"))),
+            ("aud list without us", |c| set(c, "aud", json!(["a", "b"]))),
+            ("empty aud list", |c| set(c, "aud", json!([]))),
+            ("no exp", |c| drop(c.remove("exp"))),
+            ("old exp", |c| set(c, "exp", json!(1_000_000))),
+            ("exp is no number", |c| set(c, "exp", json!("later"))),
+        ];
+        let validator = oidc_validator(|_| {}).await;
+        for (name, change) in cases {
+            let result = validator.validate(&oidc_token(change)).await;
+            assert!(matches!(result, Err(OidcError::InvalidToken)), "{name}");
+        }
+    }
+
+    #[tokio::test]
+    async fn oidc_refuses_a_token_before_its_start_time() {
+        fn starts_in(claims: &mut Claims, seconds: u64) {
+            set(claims, "nbf", json!(get_current_timestamp() + seconds));
+        }
+        let cases: [(&str, bool, fn(&mut Claims)); 6] = [
+            ("nbf is zero", true, |c| set(c, "nbf", json!(0))),
+            ("nbf is now", true, |c| starts_in(c, 0)),
+            ("nbf within the leeway", true, |c| starts_in(c, 50)),
+            ("nbf beyond the leeway", false, |c| starts_in(c, 120)),
+            ("nbf is no number", false, |c| set(c, "nbf", json!("later"))),
+            ("nbf is null", false, |c| set(c, "nbf", Value::Null)),
+        ];
+        let validator = oidc_validator(|_| {}).await;
+        for (name, accepted, change) in cases {
+            let result = validator.validate(&oidc_token(change)).await;
+            assert_eq!(result.is_ok(), accepted, "{name}");
+        }
+
+        let strict = oidc_validator(|cfg| cfg.leeway_sec = 0).await;
+        let token = oidc_token(|c| starts_in(c, 50));
+        assert!(strict.validate(&token).await.is_err());
+    }
+
+    #[tokio::test]
+    async fn oidc_accepts_only_a_signature_by_the_issuers_key() {
+        let validator = oidc_validator(|_| {}).await;
+        let good = oidc_token(|_| {});
+        assert!(validator.validate(&good).await.is_ok());
+
+        let other_key = signed_token(Algorithm::ES256, &signing_key(8), |_| {});
+        let result = validator.validate(&other_key).await;
+        assert!(matches!(result, Err(OidcError::InvalidToken)));
+
+        // {"alg":"none","kid":"k1"}, without a signature and with the good one
+        let (rest, signature) = good.rsplit_once('.').unwrap();
+        let claims = rest.split_once('.').unwrap().1;
+        for signature in ["", signature] {
+            let unsigned = format!("eyJhbGciOiJub25lIiwia2lkIjoiazEifQ.{claims}.{signature}");
+            let result = validator.validate(&unsigned).await;
+            assert!(matches!(result, Err(OidcError::InvalidToken)));
+        }
+
+        // The public key is no shared secret.
+        let public = DecodingKey::from_jwk(&public_key()).unwrap();
+        let secret = EncodingKey::from_secret(public.try_get_as_bytes().unwrap()).unwrap();
+        let shared = signed_token(Algorithm::HS256, &secret, |_| {});
+        let result = validator.validate(&shared).await;
+        assert!(matches!(result, Err(OidcError::UnsupportedAlg)));
+    }
+
+    #[tokio::test]
+    async fn oidc_without_issuer_or_audience_refuses_every_token() {
+        let changes: [fn(&mut OidcAuthConfig); 3] = [
+            |cfg| cfg.issuer.clear(),
+            |cfg| cfg.issuer = "  ".to_string(),
+            |cfg| cfg.client_id = None,
+        ];
+        for change in changes {
+            let validator = oidc_validator(change).await;
+            let result = validator.validate(&oidc_token(|_| {})).await;
+            assert!(matches!(result, Err(OidcError::MissingConfig)));
+        }
+    }
+
+    #[tokio::test]
+    async fn oidc_audience_list_replaces_the_client_id() {
+        let validator = oidc_validator(|cfg| cfg.audiences = vec!["status".to_string()]).await;
+        assert!(validator.validate(&oidc_token(|_| {})).await.is_err());
+        let token = oidc_token(|c| set(c, "aud", json!("status")));
+        assert!(validator.validate(&token).await.is_ok());
+    }
+
+    /// Builds the auth system and returns it with everything it logged.
+    fn logged_start(cfg: &AuthConfig) -> (AuthSystem, String) {
+        #[derive(Clone, Default)]
+        struct Log(Arc<std::sync::Mutex<Vec<u8>>>);
+        impl std::io::Write for Log {
+            fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+                self.0.lock().unwrap().extend_from_slice(bytes);
+                Ok(bytes.len())
+            }
+            fn flush(&mut self) -> std::io::Result<()> {
+                Ok(())
+            }
+        }
+        let log = Log::default();
+        let writer = log.clone();
+        let subscriber = tracing_subscriber::fmt()
+            .with_ansi(false)
+            .with_writer(move || writer.clone())
+            .finish();
+        let system = tracing::subscriber::with_default(subscriber, || AuthSystem::from_config(cfg));
+        let text = String::from_utf8(log.0.lock().unwrap().clone()).unwrap();
+        (system, text)
+    }
+
+    #[tokio::test]
+    async fn start_names_the_missing_oidc_settings() {
+        let mut cfg = AuthConfig {
+            mode: "oidc".to_string(),
+            protect_status: true,
+            ..Default::default()
+        };
+        let mut headers = HeaderMap::new();
+        headers.insert("authorization", "Bearer any".parse().unwrap());
+        let observe = AccessRequirement::tracey_observe();
+
+        let (system, log) = logged_start(&cfg);
+        assert!(log.contains("ERROR"), "{log}");
+        assert!(log.contains("auth.oidc.issuer"), "{log}");
+        assert!(log.contains("auth.oidc.audiences"), "{log}");
+        let gate = system.status_gate();
+        let answer = gate.authorize_http(&headers, observe, None).await;
+        assert_eq!(answer, Err(StatusCode::SERVICE_UNAVAILABLE));
+
+        cfg.oidc.issuer = ISSUER.to_string();
+        let (_, log) = logged_start(&cfg);
+        assert!(!log.contains("auth.oidc.issuer"), "{log}");
+        assert!(log.contains("auth.oidc.client_id"), "{log}");
+
+        cfg.oidc.client_id = Some("tracey".to_string());
+        assert_eq!(logged_start(&cfg).1, "");
+        cfg.oidc = OidcAuthConfig::default();
+        cfg.mode = "off".to_string();
+        assert_eq!(logged_start(&cfg).1, "");
     }
 
     #[tokio::test]
