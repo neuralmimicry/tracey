@@ -224,9 +224,13 @@ jobs:
             binary_suffix: ""
             deb_arch: ""
             can_execute: false
+          # Also on an Intel Mac: GitHub does not always have an arm64 Mac free,
+          # and one missing package stops the release. The iPhone build is a
+          # cross build on either machine. GitHub keeps this machine type until
+          # August 2027.
           - os: ios
             arch: arm64
-            runs_on: '["macos-15"]'
+            runs_on: '["macos-15-intel"]'
             rust_target: aarch64-apple-ios
             platform: ios-arm64
             archive_format: tar.gz

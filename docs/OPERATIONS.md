@@ -347,7 +347,7 @@ Default release artifacts cover all requested platform/architecture pairs:
 | --- | --- | --- | --- |
 | Linux | `x86_64-unknown-linux-gnu` | `aarch64-unknown-linux-gnu` | self-hosted `Linux` `X64` / `ARM64` |
 | Windows | `x86_64-pc-windows-msvc` | `aarch64-pc-windows-msvc` | GitHub-hosted Windows x64 / ARM64 |
-| iOS | `x86_64-apple-ios` | `aarch64-apple-ios` | GitHub-hosted macOS Intel / ARM64 build hosts |
+| iOS | `x86_64-apple-ios` | `aarch64-apple-ios` | GitHub-hosted macOS Intel build hosts for both |
 
 Linux jobs also emit `.deb` packages. iOS outputs are raw target binaries for distribution/testing, not signed App Store bundles. When `TRACEY_UPDATE_KEY` is configured and signing is enabled, the package jobs attach signed update bundles for the loader/update pipeline.
 
