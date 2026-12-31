@@ -2288,14 +2288,14 @@ mod tests {
             ..AgentLocationSnapshot::default()
         };
         let local_entries = vec![crate::tracey_ban::BanAdvertisementEntry {
-            ip: "185.136.52.240".to_string(),
+            ip: "203.0.113.40".to_string(),
             jail: "web-file-scan-probe".to_string(),
             expires_ms: None,
             ban_count: 2,
             last_ban_ms: 100,
         }];
         let remote_entries = vec![crate::tracey_ban::BanAdvertisementEntry {
-            ip: "185.136.52.240".to_string(),
+            ip: "203.0.113.40".to_string(),
             jail: "web-file-scan-probe".to_string(),
             expires_ms: None,
             ban_count: 1,
@@ -2321,7 +2321,7 @@ mod tests {
             ..AgentLocationSnapshot::default()
         };
         let local_entries = vec![crate::tracey_ban::BanAdvertisementEntry {
-            ip: "185.136.52.240".to_string(),
+            ip: "203.0.113.40".to_string(),
             jail: "web-file-scan-probe".to_string(),
             expires_ms: None,
             ban_count: 2,
@@ -2329,7 +2329,7 @@ mod tests {
         }];
         let sampled_at_ms = crate::event::now_ms();
         let remote_probe_entries = vec![crate::tracey_ban::BanProbeAdvertisementEntry {
-            ip: "185.136.52.240".to_string(),
+            ip: "203.0.113.40".to_string(),
             sampled_at_ms,
             mode: "distributed_minimal_tcp_connect".to_string(),
             open_ports: vec![443],

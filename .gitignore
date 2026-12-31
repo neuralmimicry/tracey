@@ -8,3 +8,6 @@ tracey.log*
 loader/tracey-loader.manifest.json
 /target-arm64
 /target-cross
+
+# Private site list of scripts/qa/check_internal_hosts.py
+/.internal-hosts

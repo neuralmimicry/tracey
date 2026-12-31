@@ -779,7 +779,7 @@ mod tests {
         );
     }
 
-    const PEER: &str = "192.168.1.61";
+    const PEER: &str = "192.0.2.61";
     const PEER_TTL_MS: u64 = 8_000;
 
     fn peers_seen_at(seen_ms: u64) -> VerifiedPeerIps {
@@ -875,7 +875,7 @@ mod tests {
         let peers = peers_seen_at(now_ms());
         let handle = status_watch(&peers);
         for _ in 0..BURST_THRESHOLD {
-            send(&handle, Request::status_poll("192.168.1.99")).await;
+            send(&handle, Request::status_poll("192.0.2.99")).await;
         }
         assert_eq!(
             alert_kinds(&handle).await,

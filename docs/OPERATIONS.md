@@ -332,7 +332,7 @@ Workflow behaviour:
 - pull requests run Linux `amd64` and `arm64` verification only
 - default-branch pushes run verification and packaging before creating an immutable annotated tag named from the runtime build version, such as `v0.2.0042`
 - default-branch pushes create or update the GitHub release only after every package job has produced artifacts for that tag
-- non-default branch pushes run Linux `amd64` and `arm64` verification only, avoiding release-tag collisions across divergent branch histories
+- pushes to other branches start no run of their own; a new push to a pull request replaces that pull request's older run
 - manual `workflow_dispatch` runs can package any ref, and publish only when `publish_release` is enabled
 
 The workflow deliberately reuses repository scripts:

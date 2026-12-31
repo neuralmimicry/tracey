@@ -2531,8 +2531,8 @@ mod tests {
 
     #[test]
     fn parses_ipv4_proc_socket_address() {
-        let (ip, port) = parse_socket_address("017AA8C0:01BB").expect("socket");
-        assert_eq!(ip, IpAddr::V4(Ipv4Addr::new(192, 168, 122, 1)));
+        let (ip, port) = parse_socket_address("010200C0:01BB").expect("socket");
+        assert_eq!(ip, IpAddr::V4(Ipv4Addr::new(192, 0, 2, 1)));
         assert_eq!(port, 443);
     }
 
